@@ -37,7 +37,7 @@
                 </div>
 
                 <div class="d-flex gap-2">
-                    <button type="button" id="registrarButton" class="btn btn-success">Registrar Inversión (como Préstamo)</button>
+                    <a href="{% url 'prestamos:portafolio' %}" class="btn btn-success">Registrar en el portafolio</a>
                     <a href="{% url 'prestamos:home' %}" class="btn btn-secondary">Regresar</a>
                 </div>
             </form>
@@ -57,13 +57,24 @@
             let retiroFechas = {};      // { yearIndex: fechaString }
             let movimientosSimulados = []; // lista de {tipo, monto, fecha, descripcion} para enviar al registrar
 
+            function fechaLocalISO(d) {
+                const mes = String(d.getMonth() + 1).padStart(2, '0');
+                const dia = String(d.getDate()).padStart(2, '0');
+                return `${d.getFullYear()}-${mes}-${dia}`;
+            }
+
+            function parseFechaLocal(valor) {
+                const partes = valor.split('-').map(Number);
+                return new Date(partes[0], partes[1] - 1, partes[2]);
+            }
+
             function renderSimulacion() {
                 const inversionInicial = parseFloat(document.getElementById('inversionInicial').value) || 0;
                 const anos = parseInt(document.getElementById('anos').value) || 0;
                 const tasa = parseFloat(document.getElementById('tasaDescuento').value) || 0;
                 const tasaDecimal = tasa / 100;
                 const fechaBaseInput = document.getElementById('fecha_inicio_simulacion');
-                let fechaBase = fechaBaseInput && fechaBaseInput.value ? new Date(fechaBaseInput.value) : new Date();
+                let fechaBase = fechaBaseInput && fechaBaseInput.value ? parseFechaLocal(fechaBaseInput.value) : new Date();
 
                 const container = document.getElementById('simulacion');
                 if (!anos || inversionInicial <= 0) {
@@ -95,9 +106,9 @@
                     const capitalFinal = Math.max(0, capital + ingreso - retiroActual);
 
                     // Calcular fecha aproximada para el movimiento (fin de cada año)
-                    const movFecha = new Date(fechaBase);
+                    const movFecha = new Date(fechaBase.getTime());
                     movFecha.setFullYear(movFecha.getFullYear() + i + 1);
-                    const fechaStr = movFecha.toISOString().split('T')[0];
+                    const fechaStr = fechaLocalISO(movFecha);
 
                     // Registrar el ingreso generado (siempre se "genera", aunque se retire)
                     movimientosSimulados.push({
@@ -246,7 +257,11 @@
                 }
 
                 // Reusar funciones existentes (adaptadas)
-                const van = calcularVAN(inversionInicial, cashflows.slice(1), Array(anos).fill(0), tasaDescuento, anos);
+                const ingresosVan = cashflows.slice(1);
+                if (ingresosVan.length) {
+                    ingresosVan[ingresosVan.length - 1] += capital;
+                }
+                const van = calcularVAN(inversionInicial, ingresosVan, Array(anos).fill(0), tasaDescuento, anos);
                 const trc = calcularTRC(inversionInicial, cashflows.slice(1), Array(anos).fill(0));
                 const rcb = relacionCostoBeneficio(inversionInicial, cashflows.slice(1), Array(anos).fill(0), anos);
 
@@ -313,40 +328,6 @@
                 }
             });
 
-            // Al registrar: inyectar los movimientos simulados como campos ocultos
-            document.getElementById('registrarButton').addEventListener('click', (e) => {
-                // Asegurar que la simulación esté actualizada
-                renderSimulacion();
-
-                // Limpiar campos antiguos de movimientos
-                document.querySelectorAll('input[name^="movimiento_"]').forEach(el => el.remove());
-
-                // Inyectar los movimientos actuales
-                movimientosSimulados.forEach((mov, idx) => {
-                    const f = document.createElement('input');
-                    f.type = 'hidden';
-                    f.name = `movimiento_fecha_${idx}`;
-                    f.value = mov.fecha;
-                    form.appendChild(f);
-
-                    const m = document.createElement('input');
-                    m.type = 'hidden';
-                    m.name = `movimiento_monto_${idx}`;
-                    m.value = mov.monto;
-                    form.appendChild(m);
-
-                    const t = document.createElement('input');
-                    t.type = 'hidden';
-                    t.name = `movimiento_tipo_${idx}`;
-                    t.value = mov.tipo;
-                    form.appendChild(t);
-                });
-
-                form.action = "{% url 'prestamos:registrar_inversion' %}";
-                form.method = "POST";
-                form.submit();
-            });
-
             // Valores por defecto + inicializar simulación
             setTimeout(() => {
                 const inv = document.getElementById('inversionInicial');
@@ -358,8 +339,7 @@
                 if (an && !an.value) an.value = '5';
                 if (ta && !ta.value) ta.value = '7';
                 if (fe && !fe.value) {
-                    const today = new Date().toISOString().split('T')[0];
-                    fe.value = today;
+                    fe.value = fechaLocalISO(new Date());
                 }
 
                 if (an) an.dispatchEvent(new Event('change'));

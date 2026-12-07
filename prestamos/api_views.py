@@ -207,15 +207,25 @@ class MovimientoViewSet(viewsets.ModelViewSet):
             qs = qs.filter(prestamo_id=prestamo_id)
         return qs
 
+    def _prestamo_permitido(self, prestamo):
+        return prestamo is not None and (
+            self.request.user.is_superuser or prestamo.owner_id == self.request.user.id
+        )
+
     def perform_create(self, serializer):
         # Impide crear movimientos sobre préstamos que el usuario no puede ver.
         prestamo = serializer.validated_data.get('prestamo')
-        permitido = prestamo is not None and (
-            self.request.user.is_superuser or prestamo.owner_id == self.request.user.id
-        )
-        if not permitido:
+        if not self._prestamo_permitido(prestamo):
             raise PermissionDenied('No puede registrar movimientos en este préstamo.')
         serializer.save()
+        prestamo.actualizar_saldo()
+
+    def perform_update(self, serializer):
+        prestamo = serializer.instance.prestamo
+        if not self._prestamo_permitido(prestamo):
+            raise PermissionDenied('No puede modificar movimientos de este préstamo.')
+        serializer.save()
+        prestamo.actualizar_saldo()
 
     def perform_destroy(self, instance):
         prestamo = instance.prestamo

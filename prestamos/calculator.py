@@ -177,9 +177,16 @@ def build_amortization_schedule(
         pago_fixed = quantize_money(Decimal(str(pago_fijo)))
         max_periodos = 10000  # original safety limit
 
+        # Si la cuota no cubre el interés del saldo, el balance crece y el
+        # redondeo termina por tronar. No hay tabla que liquidar.
+        if tasa_periodo > 0 and pago_fixed <= quantize_money(balance * tasa_periodo):
+            return []
+
         while balance > 0 and periodo <= max_periodos:
             intereses = quantize_money(balance * tasa_periodo)
             capital = pago_fixed - intereses
+            if capital < 0:
+                break
             current_pago = pago_fixed
             if capital >= 0:
                 if capital > balance:
@@ -202,6 +209,51 @@ def build_amortization_schedule(
             periodo += 1
 
     return amortizacion
+
+
+def proyectar_cuota_cubierta(
+    monto: Decimal,
+    tasa_anual: Decimal,
+    tipo_pago: str = 'mensual',
+    pago_fijo: Optional[Decimal] = None,
+    fecha_inicio: Optional[date] = None,
+    max_periodos: int = 10400,
+) -> List[Dict[str, Any]]:
+    """Plan si la cuota se cubre en cada corte.
+
+    Misma regla que ``Prestamo.actualizar_saldo``: cubrir la cuota no genera
+    interés y el saldo baja por el abono. El último corte paga solo lo que
+    queda. No escribe en la base. Los importes salen como Decimal.
+    """
+    if pago_fijo is None or Decimal(str(pago_fijo)) <= 0:
+        return []
+    if fecha_inicio is None:
+        fecha_inicio = timezone.localdate()
+
+    balance = Decimal(str(monto))
+    if balance <= 0:
+        return []
+
+    pago = quantize_money(Decimal(str(pago_fijo)))
+    delta, _tasa_periodo = get_period_rate_and_delta(tasa_anual, tipo_pago)
+    fecha = fecha_inicio
+    filas: List[Dict[str, Any]] = []
+    periodo = 1
+
+    while balance > 0 and periodo <= max_periodos:
+        fecha = fecha + delta
+        abono = quantize_money(pago if pago < balance else balance)
+        balance = quantize_money(balance - abono)
+        filas.append({
+            'periodo': periodo,
+            'fecha': fecha,
+            'pago': abono,
+            'interes': Decimal('0.00'),
+            'capital': abono,
+            'saldo': balance,
+        })
+        periodo += 1
+    return filas
 
 
 # Convenience re-exports used by views / API for the "what-if" calculator

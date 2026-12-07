@@ -16,6 +16,13 @@ class MovimientoSerializer(serializers.ModelSerializer):
         fields = ['id', 'prestamo', 'fecha', 'monto', 'tipo', 'descripcion']
         read_only_fields = ['id']
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Al editar, el préstamo no se puede reasignar. Sin esto, un usuario
+        # movía su movimiento al préstamo de otra cuenta.
+        if getattr(self, 'instance', None) is not None and 'prestamo' in self.fields:
+            self.fields['prestamo'].read_only = True
+
 
 class PrestamoSerializer(serializers.ModelSerializer):
     movimientos = MovimientoSerializer(many=True, read_only=True)
@@ -31,6 +38,19 @@ class PrestamoSerializer(serializers.ModelSerializer):
             'movimientos', 'amortizacion',
         ]
         read_only_fields = ['id', 'saldo_actual', 'ultimo_pago', 'movimientos', 'amortizacion']
+
+    def validate_cliente(self, cliente):
+        request = self.context.get('request')
+        if cliente is None or request is None or request.user.is_superuser:
+            return cliente
+        if cliente.owner_id != request.user.id:
+            raise serializers.ValidationError('El cliente no pertenece a su cuenta.')
+        return cliente
+
+    def validate_fecha_inicio(self, value):
+        if value.year < 1900 or value.year > 2200:
+            raise serializers.ValidationError('El año queda fuera de 1900–2200.')
+        return value
 
     def get_amortizacion(self, obj):
         return obj.get_amortizacion()

@@ -61,7 +61,7 @@ class Command(BaseCommand):
             except ValueError:
                 raise CommandError('Formato de fecha inválido. Usa YYYY-MM-DD.')
         else:
-            hasta = timezone.now().date()
+            hasta = timezone.localdate()
 
         prestamos = Prestamo.objects.filter(activo=True)
         if options['rol']:

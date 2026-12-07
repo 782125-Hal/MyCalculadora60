@@ -46,7 +46,7 @@ Crea un superusuario con:
 ```bash
 python manage.py createsuperuser
 ```
-Luego inicia sesión en `/accounts/login/`. La API también requiere autenticación (usa la sesión del navegador o Basic Auth).
+Luego inicia sesión en `/accounts/login/`. La API también requiere autenticación y usa la sesión del navegador.
 
 ---
 

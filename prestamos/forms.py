@@ -1,9 +1,22 @@
 from django import forms
 from django.utils import timezone
 from decimal import Decimal
-from datetime import date
 
 from .models import Cliente, Prestamo, Inversion, MovimientoInversion
+
+ANIO_MINIMO = 1900
+ANIO_MAXIMO = 2200
+
+
+def validar_anio_razonable(fecha):
+    """Rechaza años que harían correr miles de períodos en el saldo."""
+    if fecha is None:
+        return fecha
+    if fecha.year < ANIO_MINIMO or fecha.year > ANIO_MAXIMO:
+        raise forms.ValidationError(
+            f'El año {fecha.year} queda fuera de {ANIO_MINIMO}–{ANIO_MAXIMO}.'
+        )
+    return fecha
 
 class CalculatorForm(forms.Form):
     monto = forms.DecimalField(label='Monto del Préstamo', min_value=0)
@@ -31,7 +44,10 @@ class CalculatorForm(forms.Form):
 
 class RegistrationForm(forms.Form):
     nombre = forms.CharField(label='Nombre del Cliente', max_length=200)
-    fecha_inicio = forms.DateField(label='Fecha del Préstamo', initial=date.today)
+    fecha_inicio = forms.DateField(label='Fecha del Préstamo', initial=timezone.localdate)
+
+    def clean_fecha_inicio(self):
+        return validar_anio_razonable(self.cleaned_data.get('fecha_inicio'))
     monto = forms.DecimalField(widget=forms.HiddenInput())
     tasa = forms.DecimalField(widget=forms.HiddenInput())
     pago_mensual = forms.DecimalField(widget=forms.HiddenInput())
@@ -76,7 +92,7 @@ class RegistrarPrestamoForm(forms.Form):
         choices=[('mensual', 'Mensual'), ('semanal', 'Semanal')]
     )
     fecha_inicio = forms.DateField(
-        label='Fecha de Inicio', initial=date.today,
+        label='Fecha de Inicio', initial=timezone.localdate,
         widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'),
     )
     modo = forms.ChoiceField(
@@ -103,6 +119,11 @@ class RegistrarPrestamoForm(forms.Form):
         if modo == 'fixed_payment' and not pago:
             self.add_error('pago_mensual',
                            'En modo Pago Fijo debes indicar cuánto se paga cada período.')
+        if cleaned_data.get('fecha_inicio'):
+            try:
+                validar_anio_razonable(cleaned_data['fecha_inicio'])
+            except forms.ValidationError as exc:
+                self.add_error('fecha_inicio', exc)
 
         return cleaned_data
 
@@ -122,7 +143,7 @@ class PagoForm(forms.Form):
     )
     fecha = forms.DateField(
         label='Fecha del Pago',
-        initial=date.today,
+        initial=timezone.localdate,
         widget=forms.DateInput(attrs={'type': 'date'})
     )
     descripcion = forms.CharField(
@@ -149,7 +170,7 @@ class IncrementoForm(forms.Form):
     )
     fecha = forms.DateField(
         label='Fecha del Incremento',
-        initial=date.today,
+        initial=timezone.localdate,
         widget=forms.DateInput(attrs={'type': 'date'})
     )
     descripcion = forms.CharField(
@@ -255,7 +276,10 @@ class CrearPrestamoSimpleForm(forms.Form):
         label='Frecuencia de Pago',
         choices=[('mensual', 'Mensual'), ('semanal', 'Semanal')],
     )
-    fecha_inicio = forms.DateField(label='Fecha de Inicio', initial=date.today)
+    fecha_inicio = forms.DateField(label='Fecha de Inicio', initial=timezone.localdate)
+
+    def clean_fecha_inicio(self):
+        return validar_anio_razonable(self.cleaned_data.get('fecha_inicio'))
     periodos_totales = forms.IntegerField(
         label='Plazo en Periodos', min_value=1, max_value=600, initial=36,
     )
@@ -275,7 +299,7 @@ class RegistrarInversionForm(forms.Form):
     )
     anos = forms.IntegerField(label='Años', min_value=1, max_value=100)
     fecha_inicio_simulacion = forms.DateField(
-        label='Fecha de Inicio', required=False, initial=date.today,
+        label='Fecha de Inicio', required=False, initial=timezone.localdate,
     )
 
 
@@ -301,7 +325,7 @@ class InversionForm(forms.Form):
         error_messages={'min_value': 'El monto debe ser mayor que cero.'},
     )
     fecha_compra = forms.DateField(
-        label='Fecha de compra', initial=date.today,
+        label='Fecha de compra', initial=timezone.localdate,
         widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'),
     )
     tasa_anual = forms.DecimalField(
@@ -353,7 +377,7 @@ class MovimientoInversionForm(forms.Form):
     tipo = forms.ChoiceField(choices=MovimientoInversion.TIPO_CHOICES)
     monto = forms.DecimalField(min_value=Decimal('0.01'), max_digits=15, decimal_places=2,
                                error_messages={'min_value': 'El monto debe ser mayor que cero.'})
-    fecha = forms.DateField(required=False, initial=date.today)
+    fecha = forms.DateField(required=False, initial=timezone.localdate)
     descripcion = forms.CharField(max_length=200, required=False)
 
     def clean_fecha(self):

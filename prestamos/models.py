@@ -10,12 +10,20 @@ La lógica de amortización pura vive en prestamos/calculator.py.
 actualizar_saldo() es intencionalmente stateful (recalcula y persiste cargos de mora).
 """
 
+import datetime  # Import corregido para datetime.date.today
+import logging
+from decimal import Decimal
+
+from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.db import models, transaction
-from decimal import Decimal
-import datetime  # Import corregido para datetime.date.today
-from dateutil.relativedelta import relativedelta
 from django.utils import timezone
+
+logger = logging.getLogger(__name__)
+
+# Tope compartido por el contador de períodos y por el ciclo que escribe
+# cargos. Sin él, una fecha_inicio de año 0001 cuelga la vista y llena la base.
+TOPE_PERIODOS = 10400
 
 
 class Cliente(models.Model):
@@ -135,9 +143,6 @@ class Prestamo(models.Model):
         Este método tiene side-effects intencionales (crea registros de interés
         y hace save). Se llama desde vistas de lista/detalle y acciones de pago.
         """
-        if not self.activo:
-            return self.saldo_actual
-
         if fecha_actual is None:
             fecha_actual = timezone.localdate()
 
@@ -195,8 +200,9 @@ class Prestamo(models.Model):
                     balance += mov.monto
                 mov_index += 1
 
-            # 1) Avanzar período por período hasta la fecha objetivo
-            while fecha_periodo_start < fecha_actual:
+            # 1) Avanzar período por período hasta la fecha objetivo.
+            periodos_escritos = 0
+            while fecha_periodo_start < fecha_actual and periodos_escritos < TOPE_PERIODOS:
                 fecha_esperada = fecha_periodo_start + delta
                 suma_pagos_periodo = Decimal('0')
 
@@ -273,6 +279,13 @@ class Prestamo(models.Model):
                         )
 
                 fecha_periodo_start = fecha_esperada
+                periodos_escritos += 1
+
+            if periodos_escritos >= TOPE_PERIODOS and fecha_periodo_start < fecha_actual:
+                logger.warning(
+                    "actualizar_saldo alcanzó el tope de %s períodos en el préstamo %s",
+                    TOPE_PERIODOS, self.pk,
+                )
 
             # 2) Aplicar cualquier movimiento restante hasta la fecha actual
             while mov_index < num_mov and movimientos[mov_index].fecha <= fecha_actual:
@@ -292,8 +305,9 @@ class Prestamo(models.Model):
             ]
             self.ultimo_pago = max(pagos) if pagos else None
 
-            if self.saldo_actual <= Decimal('0.00'):
-                self.activo = False
+            # Un saldo en cero cierra el préstamo. Si después se borra un pago
+            # o se corrige un monto, el mismo recálculo lo vuelve a abrir.
+            self.activo = self.saldo_actual > Decimal('0.00')
 
             super().save()
         return self.saldo_actual
@@ -318,7 +332,7 @@ class Prestamo(models.Model):
         cursor = self.fecha_inicio + delta
         # Tope de seguridad: 200 años de períodos semanales. Sin él, una
         # fecha_inicio corrupta (año 0001) colgaría la vista.
-        while cursor <= fecha_actual and transcurridos < 10400:
+        while cursor <= fecha_actual and transcurridos < TOPE_PERIODOS:
             transcurridos += 1
             cursor += delta
         return transcurridos
@@ -335,7 +349,7 @@ class Prestamo(models.Model):
         return max(self.plazo_meses - self.periodos_transcurridos(), 0)
 
     def get_amortizacion(self):
-        """Delegates to the centralized pure calculator (see prestamos/calculator.py)."""
+        """Tabla de banco (cuota francesa). La ficha usa get_proyeccion()."""
         from .calculator import build_amortization_schedule
         return build_amortization_schedule(
             monto=self.monto_original,
@@ -343,6 +357,21 @@ class Prestamo(models.Model):
             modo=self.modo,
             tipo_pago=self.tipo_pago,
             plazo=self.plazo_meses,
+            pago_fijo=self.pago_mensual,
+            fecha_inicio=self.fecha_inicio,
+        )
+
+    def get_proyeccion(self):
+        """Plan si la cuota se cubre en cada corte. No escribe cargos.
+
+        Usa la misma regla que actualizar_saldo: cubrir la cuota no genera
+        interés y el saldo baja por el abono completo.
+        """
+        from .calculator import proyectar_cuota_cubierta
+        return proyectar_cuota_cubierta(
+            monto=self.monto_original,
+            tasa_anual=self.tasa_interes_anual,
+            tipo_pago=self.tipo_pago,
             pago_fijo=self.pago_mensual,
             fecha_inicio=self.fecha_inicio,
         )

@@ -35,6 +35,7 @@ from .calculator import (
     calculate_payment_for_term,
     calculate_term_for_payment,
     build_amortization_schedule,
+    proyectar_cuota_cubierta,
     quantize_money,
     quantize_payment,
 )
@@ -563,6 +564,8 @@ class HardeningFixesTest(TestCase):
         self.assertEqual(p.monto_original, Decimal('25000'))
         self.assertEqual(p.plazo_meses, 24)
         self.assertEqual(p.owner, self.user)
+        self.assertEqual(p.modo, 'fixed_term')
+        self.assertGreater(p.pago_mensual, 0)
 
     def test_crear_prestamo_rechaza_datos_invalidos(self):
         """Monto negativo y periodos 0 no deben crear nada."""
@@ -1768,6 +1771,18 @@ class ImportarViewTests(TestCase):
         self.assertTrue(deuda.es_deuda)
         self.assertEqual(deuda.owner, self.user)
 
+    def test_plazo_fijo_sin_cuota_la_calcula(self):
+        contenido = ('rol,contraparte,monto,tasa,frecuencia,fecha_inicio,modo,plazo\n'
+                     'prestamo,Ana,10000,12,mensual,2026-01-01,plazo_fijo,12\n')
+        self._subir(contenido, tipo='prestamos')
+        self.client.post(reverse('prestamos:importar_confirmar'))
+        prestamo = Prestamo.objects.get(nombre_cliente='Ana')
+        self.assertEqual(prestamo.modo, 'fixed_term')
+        self.assertEqual(
+            prestamo.pago_mensual,
+            calculate_payment_for_term(Decimal('10000'), Decimal('12'), 12, 'mensual'),
+        )
+
     def test_alta_masiva_de_inversiones(self):
         contenido = ('plataforma,nombre,tipo,monto,fecha_compra,tasa,plazo_dias\n'
                      'cetesdirecto,CETES 28,descuento,50000,2026-07-20,9.75,28\n')
@@ -2353,12 +2368,171 @@ class ZonaHorariaLocalTest(TestCase):
         import re
         from pathlib import Path
         raiz = Path(__file__).resolve().parent
-        patron = re.compile(r'(?<![\w.])date\.today\(\)|timezone\.now\(\)\.date\(\)')
+        # También `date.today` sin paréntesis (Django lo llama al pintar el
+        # formulario) y los comandos en management/, que el glob plano no veía.
+        patron = re.compile(r'(?<![\w.])date\.today\b|timezone\.now\(\)\.date\(\)')
         ofensores = []
-        for f in raiz.glob('*.py'):
-            if f.name.startswith('test'):
+        for f in raiz.rglob('*.py'):
+            if f.name.startswith('test') or 'migrations' in f.parts:
                 continue
+            rel = f.relative_to(raiz)
             for n, linea in enumerate(f.read_text().splitlines(), 1):
                 if patron.search(linea):
-                    ofensores.append(f'{f.name}:{n}')
+                    ofensores.append(f'{rel}:{n}')
         self.assertEqual(ofensores, [], f'usar timezone.localdate() en: {ofensores}')
+
+
+class PlanCorreccionesTests(TestCase):
+    """Cubre el plan: préstamo cerrado, API, proyección y cuota calculada."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('plan_a', password='x')
+        self.otro = User.objects.create_user('plan_b', password='x')
+
+    def _prestamo(self, owner, **kwargs):
+        datos = dict(
+            owner=owner, nombre_cliente='Plan', monto_original=Decimal('5000.00'),
+            tasa_interes_anual=Decimal('0'), tipo_pago='mensual', modo='fixed_payment',
+            pago_mensual=Decimal('2500.00'), fecha_inicio=date(2026, 1, 1),
+            saldo_actual=Decimal('5000.00'),
+        )
+        datos.update(kwargs)
+        return Prestamo.objects.create(**datos)
+
+    def test_borrar_el_pago_que_liquido_restaura_el_saldo(self):
+        p = self._prestamo(self.user, monto_original=Decimal('1000.00'),
+                           pago_mensual=Decimal('1000.00'), saldo_actual=Decimal('1000.00'))
+        pago = Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 1, 15), monto=Decimal('1000.00'), tipo='pago')
+        p.actualizar_saldo(date(2026, 2, 1))
+        self.assertFalse(p.activo)
+        self.assertEqual(p.saldo_actual, Decimal('0.00'))
+        pago.delete()
+        p.actualizar_saldo(date(2026, 2, 1))
+        p.refresh_from_db()
+        self.assertEqual(p.saldo_actual, Decimal('1000.00'))
+        self.assertTrue(p.activo)
+
+    def test_editar_la_tasa_no_regresa_al_monto_original(self):
+        p = self._prestamo(self.user)
+        Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 1, 10), monto=Decimal('2500.00'), tipo='pago')
+        Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 2, 10), monto=Decimal('2500.00'), tipo='pago')
+        p.actualizar_saldo(date(2026, 3, 1))
+        self.assertFalse(p.activo)
+        p.movimientos.filter(fecha=date(2026, 2, 10)).delete()
+        self.client.force_login(self.user)
+        with mock.patch('prestamos.models.timezone.localdate', return_value=date(2026, 3, 1)):
+            resp = self.client.post(reverse('prestamos:editar_prestamo', args=[p.pk]), {
+                'monto_original': '5000.00',
+                'tasa_interes_anual': '1',
+                'tipo_pago': 'mensual',
+            })
+        self.assertEqual(resp.status_code, 302)
+        p.refresh_from_db()
+        # Queda el pago de 2,500 y el interés de la cuota no cubierta, no los 5,000.
+        self.assertEqual(p.saldo_actual, Decimal('2502.08'))
+        self.assertTrue(p.activo)
+
+    def test_api_no_reasigna_un_movimiento_a_otro_prestamo(self):
+        from rest_framework.test import APIClient
+        propio = self._prestamo(self.user, monto_original=Decimal('100'),
+                                pago_mensual=Decimal('10'), saldo_actual=Decimal('100'))
+        ajeno = self._prestamo(self.otro, nombre_cliente='Ajeno', monto_original=Decimal('50000'),
+                               pago_mensual=Decimal('1000'), saldo_actual=Decimal('50000'))
+        mov = Movimiento.objects.create(
+            prestamo=propio, fecha=date(2026, 1, 2), monto=Decimal('10.00'), tipo='pago')
+        cliente = APIClient()
+        cliente.force_authenticate(user=self.user)
+        resp = cliente.patch(f'/api/movimientos/{mov.pk}/', {
+            'prestamo': ajeno.pk, 'monto': '99999.99', 'fecha': '2026-01-02',
+            'tipo': 'incremento_capital',
+        }, format='json')
+        self.assertEqual(resp.status_code, 200)
+        mov.refresh_from_db()
+        self.assertEqual(mov.prestamo_id, propio.pk)
+        ajeno.refresh_from_db()
+        self.assertEqual(ajeno.movimientos.count(), 0)
+
+    def test_api_rechaza_cliente_de_otra_cuenta(self):
+        from rest_framework.test import APIClient
+        cliente_ajeno = Cliente.objects.create(owner=self.otro, nombre='De otro')
+        api = APIClient()
+        api.force_authenticate(user=self.user)
+        resp = api.post('/api/prestamos/', {
+            'cliente': cliente_ajeno.pk, 'nombre_cliente': 'X',
+            'monto_original': '1000.00', 'tasa_interes_anual': '0',
+            'tipo_pago': 'mensual', 'fecha_inicio': '2026-01-01',
+            'modo': 'fixed_payment', 'pago_mensual': '100.00',
+        }, format='json')
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(Prestamo.objects.filter(cliente=cliente_ajeno).exists())
+
+    def test_tabla_francesa_no_truena_si_la_cuota_no_cubre(self):
+        tabla = build_amortization_schedule(
+            monto=Decimal('100000'), tasa_anual=Decimal('24'), modo='fixed_payment',
+            tipo_pago='mensual', pago_fijo=Decimal('100'), fecha_inicio=date(2026, 1, 1),
+        )
+        self.assertEqual(tabla, [])
+
+    def test_proyeccion_baja_el_saldo_por_la_cuota_entera(self):
+        pago = calculate_payment_for_term(Decimal('100000'), Decimal('12'), 12)
+        filas = proyectar_cuota_cubierta(
+            Decimal('100000'), Decimal('12'), 'mensual', pago, date(2026, 1, 15),
+        )
+        self.assertEqual(filas[0]['interes'], Decimal('0.00'))
+        self.assertEqual(filas[0]['pago'], Decimal('8884.88'))
+        self.assertEqual(filas[0]['saldo'], Decimal('91115.12'))
+
+    def test_detalle_muestra_la_regla_del_saldo(self):
+        pago = calculate_payment_for_term(Decimal('100000'), Decimal('12'), 12)
+        p = self._prestamo(
+            self.user, monto_original=Decimal('100000'), saldo_actual=Decimal('100000'),
+            tasa_interes_anual=Decimal('12'), pago_mensual=pago, modo='fixed_term',
+            plazo_meses=12, fecha_inicio=date(2026, 1, 15),
+        )
+        Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 2, 15), monto=pago, tipo='pago')
+        self.client.force_login(self.user)
+        with mock.patch('prestamos.views.timezone.localdate', return_value=date(2026, 2, 15)):
+            resp = self.client.get(reverse('prestamos:detalle_prestamo', args=[p.pk]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Cubrir la cuota no genera interés')
+        self.assertEqual(resp.context['saldo_actual'], Decimal('91115.12'))
+        self.assertEqual(resp.context['amortizacion'][0]['saldo'], Decimal('91115.12'))
+
+    def test_alta_rechaza_un_anio_absurdo(self):
+        from .forms import RegistrarPrestamoForm
+        form = RegistrarPrestamoForm(data={
+            'rol': 'prestamo', 'nombre': 'Ana', 'monto_original': '1000',
+            'tasa_interes_anual': '10', 'tipo_pago': 'mensual',
+            'fecha_inicio': '0001-01-01', 'modo': 'fixed_payment', 'pago_mensual': '100',
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn('fecha_inicio', form.errors)
+
+    def test_el_tope_de_periodos_frena_una_fecha_vieja(self):
+        p = self._prestamo(
+            self.user, fecha_inicio=date(1, 1, 1), tasa_interes_anual=Decimal('12'),
+            pago_mensual=Decimal('1000'),
+        )
+        with mock.patch('prestamos.models.TOPE_PERIODOS', 3):
+            p.actualizar_saldo(date(2026, 6, 1))
+        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 3)
+
+    def test_pdf_con_menor_que_en_el_nombre_se_descarga(self):
+        p = self._prestamo(self.user, nombre_cliente='A<B>')
+        self.client.force_login(self.user)
+        resp = self.client.get(reverse('prestamos:export_prestamo_pdf', args=[p.pk]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp['Content-Type'], 'application/pdf')
+
+    def test_registrar_inversion_no_crea_un_prestamo(self):
+        self.client.force_login(self.user)
+        antes = Prestamo.objects.count()
+        resp = self.client.post(reverse('prestamos:registrar_inversion'), {
+            'inversionInicial': '1000', 'tasaDescuento': '7', 'anos': '5',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(Prestamo.objects.count(), antes)

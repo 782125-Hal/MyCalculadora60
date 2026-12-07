@@ -30,6 +30,12 @@
     document.querySelector('[name="tipo_calculo"]').dispatchEvent(new Event('change'));
 </script>
 
+<p class="text-muted">
+    La cuota que sale aquí es la meta de pago de cada período.
+    En el registro, el interés aparece solo cuando esa cuota no se cubre:
+    un pago completo baja la deuda por el monto entero y no deja un cargo de interés.
+</p>
+
 {% if result %}
     <h3>Resultado:</h3>
     <p>{{ result }}</p>

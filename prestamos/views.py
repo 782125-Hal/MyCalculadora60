@@ -24,7 +24,6 @@ from .forms import (
     MovimientoForm,
     PrestamoEditForm,
     CrearPrestamoSimpleForm,
-    RegistrarInversionForm,
     InversionForm,
     MovimientoInversionForm,
 )
@@ -38,10 +37,16 @@ from .calculator import (
 import csv
 import logging
 from decimal import Decimal, InvalidOperation
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from datetime import datetime as dt  # for PDF generation (dt.now)
+from xml.sax.saxutils import escape
 
 logger = logging.getLogger(__name__)
+
+
+def _pdf_text(value):
+    """Texto de usuario para reportlab, que interpreta el párrafo como XML."""
+    return escape('' if value is None else str(value))
 
 
 def _csv_safe(value):
@@ -61,9 +66,9 @@ def home(request):
 
     # KPIs básicos — registros visibles (los propios; todos si es admin)
     visibles = prestamos_visibles(request.user)
-    # Recalcular saldos de activos ANTES de agregar, para reflejar pagos/intereses al instante.
-    for prestamo in visibles.filter(activo=True):
-        prestamo.actualizar_saldo(hoy)
+    # El saldo se actualiza al registrar un pago, al abrir la ficha, en la
+    # página visible de la lista y en el cierre diario. Recalcular aquí
+    # reescribía los cargos de interés de todos los préstamos en cada visita.
 
     # Lo que me deben y lo que debo son magnitudes opuestas: sumarlas en un
     # mismo total no significaría nada, así que van por separado.
@@ -388,9 +393,9 @@ class PrestamoDetailView(LoginRequiredMixin, DetailView):
         hoy = timezone.localdate()
         prestamo.actualizar_saldo(hoy)  # Punto 5: Actualiza saldo diario
         movimientos = prestamo.movimientos.order_by('fecha')
-        amortizacion = prestamo.get_amortizacion()
+        amortizacion = prestamo.get_proyeccion()
         total_pagado = (
-            prestamo.movimientos.filter(tipo='pago')
+            prestamo.movimientos.filter(tipo='pago', fecha__lte=hoy)
             .aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
         )
         context.update({
@@ -540,6 +545,11 @@ def editar_prestamo(request, prestamo_id):
                     prestamo.tasa_interes_anual = form.cleaned_data['tasa_interes_anual']
                     prestamo.tipo_pago = form.cleaned_data['tipo_pago']
 
+                    # El saldo no se pisa con el monto original: actualizar_saldo
+                    # ya parte de ese monto y vuelve a aplicar pagos e intereses.
+                    # Hacerlo antes dejaba el monto original guardado cuando el
+                    # préstamo estaba cerrado y el recálculo no corría.
+
                     # El usuario captura los pagos que le faltan; el modelo guarda
                     # el plazo total desde fecha_inicio. La traducción se hace
                     # DESPUÉS de fijar tipo_pago porque los períodos ya vencidos
@@ -564,7 +574,6 @@ def editar_prestamo(request, prestamo_id):
                             )
                         detalle_plazo = f" · faltan {pagos_restantes} pagos"
 
-                    prestamo.saldo_actual = prestamo.monto_original  # Reset
                     prestamo.save()
                     prestamo.actualizar_saldo()
                     registrar_auditoria(request.user, 'editar', 'Prestamo', prestamo.pk,
@@ -618,17 +627,25 @@ def crear_prestamo(request):
             try:
                 cliente = form.cleaned_data['cliente']
                 monto = form.cleaned_data['monto']
+                plazo = form.cleaned_data['periodos_totales']
+                tipo_pago = form.cleaned_data['tipo_pago']
+                tasa = form.cleaned_data['tasa_interes_anual']
+                # Sin cuota, actualizar_saldo nunca genera interés. El plazo
+                # que captura esta pantalla define una cuota de plazo fijo.
+                pago = calculate_payment_for_term(monto, tasa, plazo, tipo_pago)
                 with transaction.atomic():
                     prestamo = Prestamo.objects.create(
                         owner=request.user,
                         cliente=cliente,
                         nombre_cliente=cliente.nombre,
                         monto_original=monto,
-                        tipo_pago=form.cleaned_data['tipo_pago'],
+                        tipo_pago=tipo_pago,
                         fecha_inicio=form.cleaned_data['fecha_inicio'],
-                        tasa_interes_anual=form.cleaned_data['tasa_interes_anual'],
+                        tasa_interes_anual=tasa,
                         saldo_actual=monto,
-                        plazo_meses=form.cleaned_data['periodos_totales'],
+                        modo='fixed_term',
+                        plazo_meses=plazo,
+                        pago_mensual=pago,
                     )
                     registrar_auditoria(request.user, 'crear', 'Prestamo', prestamo.pk,
                                         f"{cliente.nombre} · ${monto}")
@@ -651,84 +668,13 @@ def inversiones(request):
 
 @login_required
 def registrar_inversion(request):
-    """Vista para registrar una inversión como préstamo + sus movimientos simulados."""
-    if request.method == 'POST':
-        form = RegistrarInversionForm(request.POST)
-        if not form.is_valid():
-            for field, errors in form.errors.items():
-                for error in errors:
-                    messages.error(request, f"{field}: {error}")
-            return render(request, 'prestamos/inversiones.html')
+    """La simulación ya no se guarda como préstamo.
 
-        # Tipos de movimiento permitidos desde el frontend (evita valores arbitrarios).
-        TIPOS_MOV_VALIDOS = {'pago', 'incremento_capital'}
-
-        try:
-            inversion_inicial = form.cleaned_data['inversionInicial']
-            tasa_descuento = form.cleaned_data['tasaDescuento']
-            anos = form.cleaned_data['anos']
-            fecha_base = form.cleaned_data.get('fecha_inicio_simulacion') or timezone.localdate()
-
-            with transaction.atomic():
-                cliente = Cliente.objects.create(owner=request.user, nombre="Inversión Automática", telefono="N/A")
-                prestamo = Prestamo.objects.create(
-                    owner=request.user,
-                    cliente=cliente,
-                    nombre_cliente="Inversión Automática",
-                    monto_original=inversion_inicial,
-                    tipo_pago="mensual",
-                    fecha_inicio=fecha_base,
-                    tasa_interes_anual=tasa_descuento,
-                    saldo_actual=inversion_inicial,
-                    plazo_meses=anos * 12
-                )
-
-                # Crear movimientos a partir de la simulación enviada por el frontend
-                # Esperamos campos: movimiento_fecha_0, movimiento_monto_0, movimiento_tipo_0, ...
-                idx = 0
-                while True:
-                    fecha_str = request.POST.get(f'movimiento_fecha_{idx}')
-                    monto_str = request.POST.get(f'movimiento_monto_{idx}')
-                    tipo = request.POST.get(f'movimiento_tipo_{idx}')
-
-                    if not fecha_str or not monto_str or not tipo:
-                        break
-
-                    try:
-                        mov_fecha = datetime.strptime(fecha_str, '%Y-%m-%d').date()
-                        mov_monto = Decimal(monto_str)
-                        if mov_monto > 0 and tipo in TIPOS_MOV_VALIDOS:
-                            Movimiento.objects.create(
-                                prestamo=prestamo,
-                                fecha=mov_fecha,
-                                monto=mov_monto,
-                                tipo=tipo,  # 'incremento_capital' para ingresos, 'pago' para retiros
-                                descripcion=f"Simulado - Año {idx+1}"
-                            )
-                    except (ValueError, TypeError, InvalidOperation):
-                        pass
-                    idx += 1
-
-                # Si no se enviaron movimientos detallados, al menos crear el inicial
-                if idx == 0:
-                    Movimiento.objects.create(
-                        prestamo=prestamo,
-                        fecha=fecha_base,
-                        monto=inversion_inicial,
-                        tipo='incremento_capital',
-                        descripcion='Inversión inicial'
-                    )
-
-                registrar_auditoria(request.user, 'crear', 'Prestamo', prestamo.pk,
-                                    f"Inversión · ${inversion_inicial}")
-                messages.success(request, "Inversión registrada exitosamente con sus movimientos.")
-                return redirect('prestamos:detalle_prestamo', pk=prestamo.pk)
-
-        except Exception:
-            logger.exception("Error al registrar inversión (user=%s)", request.user.pk)
-            messages.error(request, "Ocurrió un error al registrar la inversión. Intenta de nuevo.")
-
-    return render(request, 'prestamos/inversiones.html')
+    Hacerlo metía un registro "Inversión Automática" en "Me deben". Las
+    posiciones reales viven en el portafolio.
+    """
+    messages.info(request, "Las inversiones se registran en el portafolio.")
+    return redirect('prestamos:portafolio')
 
 # Cálculos centralizados en prestamos/calculator.py
 # (calculate_payment_for_term, calculate_term_for_payment, build_amortization_schedule, etc.)
@@ -790,10 +736,11 @@ def export_prestamo_csv(request, pk):
 
     writer.writerow([])
 
-    # Amortización
-    writer.writerow(['TABLA DE AMORTIZACIÓN (proyectada)'])
+    # Proyección con la misma regla del saldo: si la cuota se cubre, el
+    # interés del corte es cero y el abono baja la deuda.
+    writer.writerow(['PROYECCION SI SE CUBRE LA CUOTA'])
     writer.writerow(['Periodo', 'Fecha', 'Pago', 'Interés', 'Capital', 'Saldo'])
-    for fila in prestamo.get_amortizacion():
+    for fila in prestamo.get_proyeccion():
         writer.writerow([
             fila['periodo'],
             fila['fecha'],
@@ -832,7 +779,7 @@ def export_prestamo_pdf(request, pk):
 
     # Título
     elements.append(Paragraph(f"Estado de Cuenta - Préstamo #{prestamo.id}", styles['Title']))
-    elements.append(Paragraph(f"Cliente: {prestamo.nombre_cliente}", styles['Normal']))
+    elements.append(Paragraph(f"Cliente: {_pdf_text(prestamo.nombre_cliente)}", styles['Normal']))
     elements.append(Spacer(1, 12))
 
     # Datos básicos
@@ -882,9 +829,17 @@ def export_prestamo_pdf(request, pk):
     elements.append(t2)
     elements.append(Spacer(1, 20))
 
-    # Tabla de amortización
-    elements.append(Paragraph("<b>Tabla de Amortización (Proyectada)</b>", styles['Heading3']))
-    amort = prestamo.get_amortizacion()
+    # Proyección con la misma regla del saldo, no la tabla de banco.
+    elements.append(Paragraph("<b>Si se cubre la cuota en cada corte</b>", styles['Heading3']))
+    elements.append(Paragraph(
+        _pdf_text(
+            "Cubrir la cuota no genera interés: todo el abono baja la deuda. "
+            "El interés solo aparece cuando la cuota no se cubre."
+        ),
+        styles['Normal'],
+    ))
+    elements.append(Spacer(1, 8))
+    amort = prestamo.get_proyeccion()
     amort_data = [['Periodo', 'Fecha', 'Pago', 'Interés', 'Capital', 'Saldo']]
     for fila in amort[:25]:  # Limitar filas
         amort_data.append([
@@ -1338,16 +1293,24 @@ def _crear_registros(user, tipo, filas, destino):
         for f in filas:
             cliente = Cliente.objects.create(owner=user, nombre=f['nombre_cliente'],
                                              telefono=f.get('telefono', ''))
+            monto = Decimal(f['monto_original'])
+            tasa = Decimal(f['tasa_interes_anual'])
+            plazo = f['plazo_meses']
+            pago = Decimal(f['pago_mensual']) if f['pago_mensual'] else None
+            # Plazo fijo sin columna de cuota dejaba pago_mensual vacío y el
+            # préstamo no generaba interés. Se calcula igual que en el alta.
+            if f['modo'] == 'fixed_term' and not pago and plazo:
+                pago = calculate_payment_for_term(monto, tasa, plazo, f['tipo_pago'])
             Prestamo.objects.create(
                 owner=user, cliente=cliente, rol=f['rol'], concepto=f.get('concepto', ''),
                 nombre_cliente=f['nombre_cliente'], telefono=f.get('telefono', ''),
-                monto_original=Decimal(f['monto_original']),
-                tasa_interes_anual=Decimal(f['tasa_interes_anual']),
+                monto_original=monto,
+                tasa_interes_anual=tasa,
                 tipo_pago=f['tipo_pago'], fecha_inicio=date.fromisoformat(f['fecha_inicio']),
                 modo=f['modo'],
-                plazo_meses=f['plazo_meses'],
-                pago_mensual=Decimal(f['pago_mensual']) if f['pago_mensual'] else None,
-                saldo_actual=Decimal(f['monto_original']),
+                plazo_meses=plazo,
+                pago_mensual=pago,
+                saldo_actual=monto,
             )
         return len(filas)
 
