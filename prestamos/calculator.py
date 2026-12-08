@@ -317,8 +317,10 @@ def conciliar(
       sólo lo que falta y después de ella no vence nada más.
     - Atraso = exigido acumulado − capital pagado. Como se compara contra el
       acumulado, cada abono a capital salda la cuota vencida más antigua.
-    - Interés del corte = atraso × tasa del período (simple). Compuesto suma a
-      la base los intereses que siguen sin pagarse.
+    - Interés del corte = atraso vencido × tasa del período (simple), donde el
+      atraso vencido excluye la cuota que vence en ese mismo corte: una cuota
+      empieza a generar interés en el corte siguiente a su vencimiento.
+      Compuesto suma a la base los intereses que siguen sin pagarse.
     - Cada pago se reparte según ``orden_aplicacion``:
         intereses_primero: intereses pendientes y luego capital.
         capital_primero:   cuotas exigibles, luego intereses, luego capital.
@@ -448,18 +450,20 @@ def conciliar(
 
         exigido_k = exigido(periodo)
         atraso = max(exigido_k - capital_pagado, cero)
-        base = atraso + (intereses_pendientes if compuesto else cero)
+        # La cuota que vence hoy no genera interés hasta el próximo corte.
+        atraso_vencido = max(exigido_previo - capital_pagado, cero)
+        base = atraso_vencido + (intereses_pendientes if compuesto else cero)
         interes = quantize_money(base * tasa_periodo) if base > 0 else cero
         if interes > 0:
             intereses_pendientes += interes
             intereses_devengados += interes
             if compuesto:
                 descripcion = (
-                    f'Interés sobre {base:.2f} (atraso {atraso:.2f} '
-                    f'+ intereses pendientes {base - atraso:.2f})'
+                    f'Interés sobre {base:.2f} (atraso {atraso_vencido:.2f} '
+                    f'+ intereses pendientes {base - atraso_vencido:.2f})'
                 )
             else:
-                descripcion = f'Interés simple sobre atraso de {atraso:.2f}'
+                descripcion = f'Interés simple sobre atraso de {atraso_vencido:.2f}'
             cargos.append({'fecha': corte, 'monto': interes, 'descripcion': descripcion})
 
         filas.append({
