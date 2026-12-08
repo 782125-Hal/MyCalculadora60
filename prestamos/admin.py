@@ -1,6 +1,7 @@
 
 from django.contrib import admin
-from .models import Cliente, Prestamo, Movimiento, Inversion, MovimientoInversion, RegistroAuditoria
+from .models import (Cliente, Prestamo, Movimiento, PagoReportado, Inversion,
+                     MovimientoInversion, RegistroAuditoria)
 
 @admin.register(Cliente)
 class ClienteAdmin(admin.ModelAdmin):
@@ -35,10 +36,18 @@ class PrestamoAdmin(admin.ModelAdmin):
 
 @admin.register(Movimiento)
 class MovimientoAdmin(admin.ModelAdmin):
-    list_display = ('prestamo', 'tipo', 'monto', 'fecha', 'descripcion')
-    list_filter = ('tipo', 'fecha')
+    list_display = ('prestamo', 'tipo', 'monto', 'moneda', 'monto_divisa', 'tipo_cambio', 'fecha', 'descripcion')
+    list_filter = ('tipo', 'moneda', 'fecha')
     search_fields = ('prestamo__nombre_cliente', 'descripcion')
     date_hierarchy = 'fecha'  # Para navegación por fechas
+    readonly_fields = ('aplicado_capital', 'aplicado_intereses', 'aplicacion')
+
+
+@admin.register(PagoReportado)
+class PagoReportadoAdmin(admin.ModelAdmin):
+    list_display = ('prestamo', 'fecha', 'monto', 'moneda', 'comprobante', 'estado')
+    list_filter = ('estado', 'moneda')
+    search_fields = ('prestamo__nombre_cliente', 'comprobante', 'notas')
 
 
 @admin.register(RegistroAuditoria)

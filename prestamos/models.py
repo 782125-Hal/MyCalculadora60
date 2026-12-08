@@ -97,15 +97,30 @@ class Prestamo(models.Model):
         choices=[('fixed_term', 'Fixed Term'), ('fixed_payment', 'Fixed Payment')],
         default='fixed_payment'
     )
-    capitalizar_intereses = models.BooleanField(
-        default=False,
-        verbose_name='Capitalizar intereses no pagados',
+    TIPO_INTERES_SIMPLE = 'simple'
+    TIPO_INTERES_COMPUESTO = 'compuesto'
+    TIPO_INTERES_CHOICES = [
+        (TIPO_INTERES_SIMPLE, 'Simple sobre cuotas vencidas'),
+        (TIPO_INTERES_COMPUESTO, 'Compuesto (capitaliza intereses no pagados)'),
+    ]
+    tipo_interes = models.CharField(
+        max_length=10, choices=TIPO_INTERES_CHOICES, default=TIPO_INTERES_SIMPLE,
+        verbose_name='Interés moratorio',
         help_text=(
-            'Si está activo, el interés que no se paga se acumula a la base del '
-            'período siguiente (interés compuesto) y los pagos liquidan primero '
-            'los intereses devengados y después la cuota. Apagado, cada período '
-            'devenga sólo sobre la cuota no cubierta.'
+            'Simple: cada corte devenga sólo sobre las cuotas vencidas sin pagar. '
+            'Compuesto: además devenga sobre los intereses que siguen sin pagarse.'
         ),
+    )
+    ORDEN_INTERESES_PRIMERO = 'intereses_primero'
+    ORDEN_CAPITAL_PRIMERO = 'capital_primero'
+    ORDEN_APLICACION_CHOICES = [
+        (ORDEN_INTERESES_PRIMERO, 'Primero intereses, luego capital'),
+        (ORDEN_CAPITAL_PRIMERO, 'Primero cuotas vencidas, luego intereses'),
+    ]
+    orden_aplicacion = models.CharField(
+        max_length=20, choices=ORDEN_APLICACION_CHOICES, default=ORDEN_INTERESES_PRIMERO,
+        verbose_name='Orden de aplicación de pagos',
+        help_text='Cómo se reparte cada pago entre intereses pendientes y capital.',
     )
 
     def __str__(self):
@@ -133,10 +148,10 @@ class Prestamo(models.Model):
         Recalcula el saldo_actual del préstamo hasta 'fecha_actual' (o hoy).
 
         Comportamiento:
-        - Simula período por período (mensual o semanal según tipo_pago).
-        - Aplica todos los Movimientos (pagos, incrementos, cargos previos) en orden.
-        - Si un período completo transcurrió SIN ningún pago, genera automáticamente
-          un Movimiento de tipo 'interes_cargo' (evita duplicados).
+        - Simula corte por corte con calculator.conciliar (ver sus reglas).
+        - Genera un 'interes_cargo' en cada corte con cuotas vencidas sin pagar.
+        - Guarda en cada pago cuánto fue a intereses y cuánto a capital.
+        - saldo_actual = capital pendiente + intereses pendientes.
         - Actualiza saldo_actual, activo (si saldo <= 0), y ultimo_pago.
         - Persiste los cambios (y los nuevos cargos de interés).
 
@@ -146,159 +161,46 @@ class Prestamo(models.Model):
         if fecha_actual is None:
             fecha_actual = timezone.localdate()
 
-        from .calculator import get_period_rate_and_delta, quantize_money
-
         with transaction.atomic():
             # DECISIÓN DE NEGOCIO (re-simulación retroactiva SIN perdones históricos):
             # se purgan TODOS los cargos de interés autogenerados y se regeneran desde
-            # cero según la regla vigente. La simulación es la única fuente de verdad de
-            # los interes_cargo (por eso ya no hay guarda de "fecha ya cargada").
-            #
-            # El interés de cada período se cobra sobre lo que FALTÓ por pagar, no sobre
-            # la mensualidad completa: quien abona parte de su cuota sólo devenga interés
-            # por el resto. El cargo se suma al capital, así que el saldo siguiente ya lo
-            # incluye.
+            # cero según la regla vigente. La simulación (calculator.conciliar) es la
+            # única fuente de verdad de los interes_cargo y del reparto de cada pago.
             self.movimientos.filter(tipo='interes_cargo').delete()
+            movimientos = list(self.movimientos.all())
+            resultado = self.conciliar(fecha_actual, movimientos)
 
-            balance = Decimal(self.monto_original)
-            fecha_periodo_start = self.fecha_inicio
+            Movimiento.objects.bulk_create([
+                Movimiento(prestamo=self, fecha=c['fecha'], monto=c['monto'],
+                           tipo='interes_cargo', descripcion=c['descripcion'])
+                for c in resultado['cargos']
+            ])
 
-            delta, tasa_periodo = get_period_rate_and_delta(
-                self.tasa_interes_anual, self.tipo_pago
-            )
+            # El reparto de cada pago queda registrado en el propio movimiento,
+            # para que se vea cuánto fue a intereses y cuánto a capital con el
+            # orden de aplicación vigente.
+            aplicaciones = resultado['aplicaciones']
+            cambiados = []
+            for mov in movimientos:
+                aplicado = aplicaciones.get(mov.pk)
+                capital = aplicado['capital'] if aplicado else None
+                intereses = aplicado['intereses'] if aplicado else None
+                detalle = aplicado['detalle'] if aplicado else ''
+                if (mov.aplicado_capital, mov.aplicado_intereses, mov.aplicacion) != (capital, intereses, detalle):
+                    mov.aplicado_capital, mov.aplicado_intereses, mov.aplicacion = capital, intereses, detalle
+                    cambiados.append(mov)
+            if cambiados:
+                Movimiento.objects.bulk_update(
+                    cambiados, ['aplicado_capital', 'aplicado_intereses', 'aplicacion'])
 
-            # Movimientos reales tras la purga (pagos e incrementos; ya no hay interes_cargo).
-            movimientos = list(self.movimientos.order_by('fecha'))
-
-            mov_index = 0
-            num_mov = len(movimientos)
-            pago_minimo = self.pago_mensual or Decimal('0')
-
-            # Cuotas de períodos ya vencidos que siguen sin cubrirse. Un pago
-            # salda primero este adeudo y sólo el excedente acredita el período
-            # en curso: quien paga el día 31 está liquidando el corte del 28 que
-            # ya venció, no adelantando el corte siguiente.
-            adeudo_vencido = Decimal('0')
-
-            # Intereses ya devengados que siguen sin pagarse. Sólo se usan
-            # cuando `capitalizar_intereses` está activo: son la base extra que
-            # se suma al siguiente período y lo primero que liquida un pago.
-            intereses_pendientes = Decimal('0')
-
-            # 0) Movimientos con fecha anterior o igual al inicio del préstamo.
-            # Se aplican al balance pero no pertenecen a ningún período. Sin este
-            # consumo previo el cursor se quedaba atascado en ellos —la condición
-            # del bucle exige fecha > fecha_periodo_start—, de modo que ningún pago
-            # posterior se contabilizaba y TODOS los períodos salían como no
-            # cubiertos. Basta un movimiento con el año mal capturado para que un
-            # préstamo al corriente devengue intereses en cada período.
-            while mov_index < num_mov and movimientos[mov_index].fecha <= self.fecha_inicio:
-                mov = movimientos[mov_index]
-                if mov.tipo == 'pago':
-                    balance -= mov.monto
-                elif mov.tipo == 'incremento_capital':
-                    balance += mov.monto
-                mov_index += 1
-
-            # 1) Avanzar período por período hasta la fecha objetivo.
-            periodos_escritos = 0
-            while fecha_periodo_start < fecha_actual and periodos_escritos < TOPE_PERIODOS:
-                fecha_esperada = fecha_periodo_start + delta
-                suma_pagos_periodo = Decimal('0')
-
-                # Aplicar movimientos ocurridos en este período, acumulando pagos
-                while (mov_index < num_mov and
-                       movimientos[mov_index].fecha <= fecha_esperada and
-                       movimientos[mov_index].fecha > fecha_periodo_start):
-                    mov = movimientos[mov_index]
-                    if mov.tipo == 'pago':
-                        balance -= mov.monto
-                        suma_pagos_periodo += mov.monto
-                    elif mov.tipo == 'incremento_capital':
-                        balance += mov.monto
-                    mov_index += 1
-
-                # Un pago liquida primero las cuotas vencidas y sólo lo que
-                # sobra acredita el período en curso. Sin esta imputación, un
-                # pago hecho pocos días DESPUÉS del corte caía por fecha en la
-                # ventana siguiente y la daba por cubierta, de modo que el
-                # período que realmente quedó sin pago nunca devengaba interés.
-                disponible = suma_pagos_periodo
-
-                # Con capitalización el pago sigue la cascada estándar del
-                # crédito: liquida primero los intereses devengados, después las
-                # cuotas vencidas, y sólo el remanente acredita el período en
-                # curso. Sin ella el interés nunca se "cobra" por separado, así
-                # que el pago entero va contra cuotas (comportamiento histórico).
-                if self.capitalizar_intereses:
-                    abono_intereses = min(disponible, intereses_pendientes)
-                    intereses_pendientes -= abono_intereses
-                    disponible -= abono_intereses
-
-                abono_a_vencido = min(disponible, adeudo_vencido)
-                adeudo_vencido -= abono_a_vencido
-                acredita_periodo = disponible - abono_a_vencido
-
-                # Interés sobre el faltante del período, no sobre la mensualidad
-                # entera: si la cuota es 3,975 y se abonaron 3,000, el interés
-                # corre sólo sobre los 975 restantes. Se suma al capital.
-                # pago_minimo 0 (pago_mensual None/0) => faltante <= 0 => nunca cobra.
-                if fecha_esperada <= fecha_actual:
-                    faltante = pago_minimo - acredita_periodo
-                    base = Decimal('0.00')
-                    if faltante > 0:
-                        adeudo_vencido += faltante
-                        # La base compuesta arrastra los intereses que siguen sin
-                        # pagarse, de modo que cada período devenga sobre la cuota
-                        # faltante MÁS lo ya acumulado.
-                        base = faltante + intereses_pendientes if self.capitalizar_intereses else faltante
-                    intereses = quantize_money(base * tasa_periodo) if base > 0 else Decimal('0.00')
-                    # Un cargo de 0 no aporta información y ensucia el historial:
-                    # ocurre con tasa 0% o cuando el faltante redondea por debajo
-                    # del centavo.
-                    if intereses > 0:
-                        balance += intereses
-                        if self.capitalizar_intereses:
-                            acumulado = (base - faltante).quantize(Decimal('0.01'))
-                            descripcion = (
-                                f'Interés sobre {base.quantize(Decimal("0.01"))} '
-                                f'(cuota {faltante.quantize(Decimal("0.01"))} '
-                                f'+ intereses acumulados {acumulado})'
-                            )
-                            intereses_pendientes += intereses
-                        else:
-                            descripcion = (
-                                f'Interés sobre {faltante.quantize(Decimal("0.01"))} no cubierto'
-                            )
-                        Movimiento.objects.create(
-                            prestamo=self,
-                            fecha=fecha_esperada,
-                            monto=intereses,
-                            tipo='interes_cargo',
-                            descripcion=descripcion,
-                        )
-
-                fecha_periodo_start = fecha_esperada
-                periodos_escritos += 1
-
-            if periodos_escritos >= TOPE_PERIODOS and fecha_periodo_start < fecha_actual:
+            resumen = resultado['resumen']
+            if resumen['periodos'] >= TOPE_PERIODOS:
                 logger.warning(
                     "actualizar_saldo alcanzó el tope de %s períodos en el préstamo %s",
                     TOPE_PERIODOS, self.pk,
                 )
 
-            # 2) Aplicar cualquier movimiento restante hasta la fecha actual
-            while mov_index < num_mov and movimientos[mov_index].fecha <= fecha_actual:
-                mov = movimientos[mov_index]
-                if mov.tipo == 'pago':
-                    balance -= mov.monto
-                elif mov.tipo == 'incremento_capital':
-                    balance += mov.monto
-                mov_index += 1
-
-            # 3) Persistir estado final
-            self.saldo_actual = max(balance, Decimal('0.00'))
-
+            self.saldo_actual = resumen['saldo_total']
             pagos = [
                 mov.fecha for mov in movimientos
                 if mov.tipo == 'pago' and mov.fecha <= fecha_actual
@@ -311,6 +213,26 @@ class Prestamo(models.Model):
 
             super().save()
         return self.saldo_actual
+
+    def conciliar(self, fecha_actual=None, movimientos=None):
+        """Simulación completa sin escribir: filas por corte, reparto y resumen."""
+        from .calculator import conciliar
+        if fecha_actual is None:
+            fecha_actual = timezone.localdate()
+        if movimientos is None:
+            movimientos = list(self.movimientos.exclude(tipo='interes_cargo'))
+        return conciliar(
+            monto_original=self.monto_original,
+            tasa_anual=self.tasa_interes_anual,
+            tipo_pago=self.tipo_pago,
+            pago_fijo=self.pago_mensual,
+            fecha_inicio=self.fecha_inicio,
+            movimientos=movimientos,
+            hasta=fecha_actual,
+            tipo_interes=self.tipo_interes,
+            orden_aplicacion=self.orden_aplicacion,
+            max_periodos=TOPE_PERIODOS,
+        )
 
     def periodos_transcurridos(self, fecha_actual=None):
         """Cuántos períodos completos ya vencieron desde `fecha_inicio`.
@@ -325,16 +247,15 @@ class Prestamo(models.Model):
         if fecha_actual <= self.fecha_inicio:
             return 0
 
-        from .calculator import get_period_rate_and_delta
+        from .calculator import get_period_rate_and_delta, fecha_de_corte
         delta, _ = get_period_rate_and_delta(self.tasa_interes_anual, self.tipo_pago)
 
         transcurridos = 0
-        cursor = self.fecha_inicio + delta
         # Tope de seguridad: 200 años de períodos semanales. Sin él, una
         # fecha_inicio corrupta (año 0001) colgaría la vista.
-        while cursor <= fecha_actual and transcurridos < TOPE_PERIODOS:
+        while (transcurridos < TOPE_PERIODOS and
+               fecha_de_corte(self.fecha_inicio, delta, transcurridos + 1) <= fecha_actual):
             transcurridos += 1
-            cursor += delta
         return transcurridos
 
     @property
@@ -368,8 +289,10 @@ class Prestamo(models.Model):
         interés y el saldo baja por el abono completo.
         """
         from .calculator import proyectar_cuota_cubierta
+        enganche = sum(
+            (m.monto for m in self.movimientos.filter(tipo='enganche')), Decimal('0.00'))
         return proyectar_cuota_cubierta(
-            monto=self.monto_original,
+            monto=self.monto_original - enganche,
             tasa_anual=self.tasa_interes_anual,
             tipo_pago=self.tipo_pago,
             pago_fijo=self.pago_mensual,
@@ -457,17 +380,83 @@ def registrar_auditoria(user, accion, modelo, objeto_id=None, detalle=''):
 
 
 class Movimiento(models.Model):
+    TIPO_CHOICES = [
+        ('pago', 'Pago'),
+        ('enganche', 'Enganche'),
+        ('incremento_capital', 'Incremento de Capital'),
+        ('interes_cargo', 'Cargo de Interés'),
+    ]
+    MONEDA_MXN = 'MXN'
+    MONEDA_USD = 'USD'
+    MONEDA_CHOICES = [(MONEDA_MXN, 'Pesos (MXN)'), (MONEDA_USD, 'Dólares (USD)')]
+
     prestamo = models.ForeignKey(Prestamo, on_delete=models.CASCADE, related_name='movimientos')
     fecha = models.DateField(default=timezone.localdate)  # Corregido con datetime
+    # Siempre en pesos: es el importe que entra al cálculo del saldo.
     monto = models.DecimalField(max_digits=15, decimal_places=2)
-    tipo = models.CharField(
-        max_length=20,
-        choices=[('pago', 'Pago'), ('incremento_capital', 'Incremento de Capital'), ('interes_cargo', 'Cargo de Interés')]
-    )
+    tipo = models.CharField(max_length=20, choices=TIPO_CHOICES)
     descripcion = models.TextField(blank=True)
+
+    # Pagos en otra moneda: se conserva lo que realmente se entregó y el tipo
+    # de cambio con que se convirtió, para poder conciliarlo después.
+    moneda = models.CharField(max_length=3, choices=MONEDA_CHOICES, default=MONEDA_MXN)
+    monto_divisa = models.DecimalField(
+        max_digits=15, decimal_places=2, null=True, blank=True,
+        help_text='Importe en la moneda original (p. ej. dólares entregados).')
+    tipo_cambio = models.DecimalField(
+        max_digits=12, decimal_places=6, null=True, blank=True,
+        help_text='Pesos por unidad de la moneda original.')
+
+    # Reparto calculado por actualizar_saldo según el orden de aplicación.
+    aplicado_capital = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    aplicado_intereses = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    aplicacion = models.CharField(max_length=200, blank=True)
 
     def __str__(self):
         return f"{self.tipo.capitalize()} {self.id} - {self.monto} ({self.fecha})"
+
+    @property
+    def en_divisa(self):
+        return self.moneda != self.MONEDA_MXN and self.monto_divisa is not None
+
+
+class PagoReportado(models.Model):
+    """Un pago que el deudor dice haber hecho y que no está registrado.
+
+    No entra al saldo hasta que se confirma: confirmar crea el Movimiento de
+    pago y lo enlaza, de modo que queda la huella de dónde salió.
+    """
+    ESTADO_PENDIENTE = 'pendiente'
+    ESTADO_CONFIRMADO = 'confirmado'
+    ESTADO_RECHAZADO = 'rechazado'
+    ESTADO_CHOICES = [
+        (ESTADO_PENDIENTE, 'Por verificar'),
+        (ESTADO_CONFIRMADO, 'Confirmado'),
+        (ESTADO_RECHAZADO, 'Rechazado'),
+    ]
+
+    prestamo = models.ForeignKey(Prestamo, on_delete=models.CASCADE, related_name='pagos_reportados')
+    fecha = models.DateField()
+    monto = models.DecimalField(max_digits=15, decimal_places=2)
+    moneda = models.CharField(max_length=3, choices=Movimiento.MONEDA_CHOICES,
+                              default=Movimiento.MONEDA_MXN)
+    monto_divisa = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    tipo_cambio = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
+    comprobante = models.CharField(
+        max_length=300, blank=True,
+        help_text='Folio, referencia bancaria o liga al comprobante.')
+    notas = models.TextField(blank=True)
+    estado = models.CharField(max_length=10, choices=ESTADO_CHOICES, default=ESTADO_PENDIENTE)
+    movimiento = models.OneToOneField(
+        Movimiento, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reporte_origen')
+    creado = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['fecha', 'id']
+
+    def __str__(self):
+        return f'Pago reportado {self.monto} ({self.fecha}) · {self.get_estado_display()}'
 
 
 

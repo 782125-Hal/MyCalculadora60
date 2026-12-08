@@ -13,8 +13,10 @@ class ClienteSerializer(serializers.ModelSerializer):
 class MovimientoSerializer(serializers.ModelSerializer):
     class Meta:
         model = Movimiento
-        fields = ['id', 'prestamo', 'fecha', 'monto', 'tipo', 'descripcion']
-        read_only_fields = ['id']
+        fields = ['id', 'prestamo', 'fecha', 'monto', 'tipo', 'descripcion',
+                  'moneda', 'monto_divisa', 'tipo_cambio',
+                  'aplicado_capital', 'aplicado_intereses', 'aplicacion']
+        read_only_fields = ['id', 'aplicado_capital', 'aplicado_intereses', 'aplicacion']
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -35,6 +37,7 @@ class PrestamoSerializer(serializers.ModelSerializer):
             'monto_original', 'tasa_interes_anual', 'tipo_pago',
             'fecha_inicio', 'saldo_actual', 'pago_mensual',
             'plazo_meses', 'activo', 'ultimo_pago', 'modo',
+            'tipo_interes', 'orden_aplicacion',
             'movimientos', 'amortizacion',
         ]
         read_only_fields = ['id', 'saldo_actual', 'ultimo_pago', 'movimientos', 'amortizacion']

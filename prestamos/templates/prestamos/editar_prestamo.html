@@ -40,6 +40,32 @@
                 </div>
 
                 <div class="mb-3">
+                    <label for="fecha_inicio" class="form-label fw-bold">Fecha de inicio</label>
+                    <input type="date" name="fecha_inicio" id="fecha_inicio" class="form-control"
+                           value="{{ prestamo.fecha_inicio|date:'Y-m-d' }}">
+                    <div class="form-text">Cada corte cae este mismo día del mes, contado desde el inicio.</div>
+                </div>
+
+                <div class="mb-3">
+                    <label for="tipo_interes" class="form-label fw-bold">Interés moratorio</label>
+                    <select name="tipo_interes" id="tipo_interes" class="form-select">
+                        {% for valor, etiqueta in prestamo.TIPO_INTERES_CHOICES %}
+                        <option value="{{ valor }}" {% if prestamo.tipo_interes == valor %}selected{% endif %}>{{ etiqueta }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="mb-3">
+                    <label for="orden_aplicacion" class="form-label fw-bold">Orden de aplicación de pagos</label>
+                    <select name="orden_aplicacion" id="orden_aplicacion" class="form-select">
+                        {% for valor, etiqueta in prestamo.ORDEN_APLICACION_CHOICES %}
+                        <option value="{{ valor }}" {% if prestamo.orden_aplicacion == valor %}selected{% endif %}>{{ etiqueta }}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="form-text">El cambio queda en la bitácora y se recalculan todos los pagos.</div>
+                </div>
+
+                <div class="mb-3">
                     <label for="pagos_restantes" class="form-label fw-bold">Pagos que faltan</label>
                     <input type="number" step="1" min="0" name="pagos_restantes"
                            id="pagos_restantes" class="form-control"

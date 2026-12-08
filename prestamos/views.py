@@ -11,7 +11,7 @@ from django.views import View
 from django.views.generic import DetailView
 
 from .models import (
-    Cliente, Prestamo, Movimiento, registrar_auditoria,
+    Cliente, Prestamo, Movimiento, PagoReportado, registrar_auditoria,
     prestamos_visibles, movimientos_visibles, clientes_visibles,
     Inversion, MovimientoInversion, inversiones_visibles,
 )
@@ -22,6 +22,7 @@ from .forms import (
     PagoForm,
     IncrementoForm,
     MovimientoForm,
+    PagoReportadoForm,
     PrestamoEditForm,
     CrearPrestamoSimpleForm,
     InversionForm,
@@ -42,6 +43,13 @@ from datetime import datetime as dt  # for PDF generation (dt.now)
 from xml.sax.saxutils import escape
 
 logger = logging.getLogger(__name__)
+
+
+def _detalle_divisa(datos):
+    """Texto para la auditoría de un pago en dólares."""
+    if datos.get('moneda') == Movimiento.MONEDA_USD:
+        return f" ({datos['monto_divisa']} USD a {datos['tipo_cambio']})"
+    return ''
 
 
 def _pdf_text(value):
@@ -392,17 +400,15 @@ class PrestamoDetailView(LoginRequiredMixin, DetailView):
         prestamo = self.object
         hoy = timezone.localdate()
         prestamo.actualizar_saldo(hoy)  # Punto 5: Actualiza saldo diario
-        movimientos = prestamo.movimientos.order_by('fecha')
+        movimientos = prestamo.movimientos.order_by('fecha', 'id')
         amortizacion = prestamo.get_proyeccion()
-        total_pagado = (
-            prestamo.movimientos.filter(tipo='pago', fecha__lte=hoy)
-            .aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-        )
+        resumen = prestamo.conciliar(hoy)['resumen']
         context.update({
             'amortizacion': amortizacion,
             'movimientos': movimientos,
             'saldo_actual': prestamo.saldo_actual,
-            'total_pagado': total_pagado,
+            'resumen': resumen,
+            'total_pagado': resumen['total_pagado'],
             'fecha_actual': hoy,
         })
         return context
@@ -417,17 +423,27 @@ def registrar_pago(request, prestamo_id):
         if form.is_valid():
             try:
                 with transaction.atomic():
+                    datos = form.cleaned_data
+                    tipo = datos['tipo']
                     Movimiento.objects.create(
                         prestamo=prestamo,
-                        fecha=form.cleaned_data['fecha'],
-                        monto=form.cleaned_data['monto'],
-                        tipo='pago',
-                        descripcion=form.cleaned_data.get('descripcion', 'Pago registrado')
+                        fecha=datos['fecha'],
+                        monto=datos['monto'],
+                        tipo=tipo,
+                        descripcion=datos.get('descripcion') or (
+                            'Enganche' if tipo == 'enganche' else 'Pago registrado'),
+                        moneda=datos['moneda'],
+                        monto_divisa=datos['monto_divisa'],
+                        tipo_cambio=datos['tipo_cambio'],
                     )
                     prestamo.actualizar_saldo(timezone.localdate())
                     registrar_auditoria(request.user, 'pago', 'Prestamo', prestamo.pk,
-                                        f"${form.cleaned_data['monto']} el {form.cleaned_data['fecha']}")
-                    messages.success(request, "Pago registrado exitosamente.")
+                                        f"{tipo} ${datos['monto']}{_detalle_divisa(datos)} "
+                                        f"el {datos['fecha']}")
+                    messages.success(
+                        request,
+                        "Enganche registrado exitosamente." if tipo == 'enganche'
+                        else "Pago registrado exitosamente.")
             except Exception:
                 logger.exception("Error al registrar pago (prestamo=%s)", prestamo_id)
                 messages.error(request, "Ocurrió un error al registrar el pago. Intenta de nuevo.")
@@ -483,13 +499,18 @@ def editar_movimiento(request, movimiento_id):
         if form.is_valid():
             try:
                 with transaction.atomic():
-                    movimiento.monto = form.cleaned_data['monto']
-                    movimiento.fecha = form.cleaned_data['fecha']
-                    movimiento.descripcion = form.cleaned_data.get('descripcion', movimiento.descripcion)
+                    datos = form.cleaned_data
+                    movimiento.monto = datos['monto']
+                    movimiento.fecha = datos['fecha']
+                    movimiento.descripcion = datos.get('descripcion', movimiento.descripcion)
+                    movimiento.moneda = datos['moneda']
+                    movimiento.monto_divisa = datos['monto_divisa']
+                    movimiento.tipo_cambio = datos['tipo_cambio']
                     movimiento.save()
                     movimiento.prestamo.actualizar_saldo()
                     registrar_auditoria(request.user, 'editar', 'Movimiento', movimiento.pk,
-                                        f"préstamo #{prestamo_id} · ${form.cleaned_data['monto']}")
+                                        f"préstamo #{prestamo_id} · ${datos['monto']}"
+                                        f"{_detalle_divisa(datos)}")
                     messages.success(request, "Movimiento editado exitosamente.")
                     return redirect('prestamos:detalle_prestamo', pk=prestamo_id)
             except Exception:
@@ -545,6 +566,15 @@ def editar_prestamo(request, prestamo_id):
                     prestamo.tasa_interes_anual = form.cleaned_data['tasa_interes_anual']
                     prestamo.tipo_pago = form.cleaned_data['tipo_pago']
 
+                    # Vacío = no tocar: un formulario viejo sin estos campos no
+                    # debe regresar el préstamo a los valores por defecto.
+                    cambios_regla = []
+                    for campo in ('fecha_inicio', 'tipo_interes', 'orden_aplicacion'):
+                        nuevo = form.cleaned_data.get(campo)
+                        if nuevo and nuevo != getattr(prestamo, campo):
+                            cambios_regla.append(f"{campo}: {getattr(prestamo, campo)} → {nuevo}")
+                            setattr(prestamo, campo, nuevo)
+
                     # El saldo no se pisa con el monto original: actualizar_saldo
                     # ya parte de ese monto y vuelve a aplicar pagos e intereses.
                     # Hacerlo antes dejaba el monto original guardado cuando el
@@ -578,7 +608,8 @@ def editar_prestamo(request, prestamo_id):
                     prestamo.actualizar_saldo()
                     registrar_auditoria(request.user, 'editar', 'Prestamo', prestamo.pk,
                                         f"monto ${prestamo.monto_original} · "
-                                        f"tasa {prestamo.tasa_interes_anual}%{detalle_plazo}")
+                                        f"tasa {prestamo.tasa_interes_anual}%{detalle_plazo}"
+                                        + ''.join(f" · {c}" for c in cambios_regla))
                     messages.success(request, "Préstamo actualizado exitosamente.")
                     return redirect('prestamos:detalle_prestamo', pk=prestamo_id)
             except Exception:
@@ -873,6 +904,94 @@ def export_prestamo_pdf(request, pk):
     response = HttpResponse(buffer, content_type='application/pdf')
     response['Content-Disposition'] = f'attachment; filename="estado_cuenta_prestamo_{pk}.pdf"'
     return response
+
+# ============================================
+# Conciliación y pagos reportados
+# ============================================
+
+@login_required
+def conciliacion_prestamo(request, pk):
+    """Reporte mes a mes desde el primer corte: lo que venció, lo que se
+    aplicó, el atraso y el interés de cada corte. Sale de la misma simulación
+    que el saldo, así que siempre cuadra con él."""
+    prestamo = get_object_or_404(prestamos_visibles(request.user), pk=pk)
+    hoy = timezone.localdate()
+    prestamo.actualizar_saldo(hoy)
+    resultado = prestamo.conciliar(hoy)
+
+    if request.GET.get('formato') == 'csv':
+        response = HttpResponse(content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="conciliacion_{pk}.csv"'
+        writer = csv.writer(response)
+        writer.writerow(['Periodo', 'Corte', 'Cuota vencida', 'Pagos del mes', 'Aplicado a capital',
+                         'Aplicado a intereses', 'Saldo atrasado', 'Interés del mes',
+                         'Intereses pendientes', 'Saldo de capital'])
+        for f in resultado['filas']:
+            writer.writerow([f['periodo'], f['fecha'], f['cuota'], f['pagos'], f['aplicado_capital'],
+                             f['aplicado_intereses'], f['atraso'], f['interes'],
+                             f['intereses_pendientes'], f['saldo_capital']])
+        return response
+
+    pagos = prestamo.movimientos.filter(tipo__in=['pago', 'enganche']).order_by('fecha', 'id')
+    return render(request, 'prestamos/conciliacion.html', {
+        'prestamo': prestamo,
+        'filas': resultado['filas'],
+        'resumen': resultado['resumen'],
+        'pagos': pagos,
+        'reportados': prestamo.pagos_reportados.all(),
+        'fecha_actual': hoy,
+    })
+
+
+@login_required
+def registrar_pago_reportado(request, pk):
+    prestamo = get_object_or_404(prestamos_visibles(request.user), pk=pk)
+    if request.method == 'POST':
+        form = PagoReportadoForm(request.POST)
+        if form.is_valid():
+            datos = form.cleaned_data
+            reporte = PagoReportado.objects.create(
+                prestamo=prestamo, fecha=datos['fecha'], monto=datos['monto'],
+                moneda=datos['moneda'], monto_divisa=datos['monto_divisa'],
+                tipo_cambio=datos['tipo_cambio'], comprobante=datos.get('comprobante', ''),
+                notas=datos.get('notas', ''),
+            )
+            registrar_auditoria(request.user, 'crear', 'PagoReportado', reporte.pk,
+                                f"préstamo #{pk} · ${reporte.monto} el {reporte.fecha}")
+            messages.success(request, "Pago reportado guardado. No afecta el saldo hasta confirmarlo.")
+        else:
+            _flash_errores(request, form)
+    return redirect('prestamos:conciliacion_prestamo', pk=pk)
+
+
+@login_required
+def resolver_pago_reportado(request, pk, accion):
+    """Confirmar crea el pago real y lo enlaza al reporte; rechazar sólo lo marca."""
+    reporte = get_object_or_404(
+        PagoReportado.objects.filter(prestamo__in=prestamos_visibles(request.user)), pk=pk)
+    prestamo = reporte.prestamo
+    if request.method == 'POST' and reporte.estado == PagoReportado.ESTADO_PENDIENTE:
+        with transaction.atomic():
+            if accion == 'confirmar':
+                reporte.movimiento = Movimiento.objects.create(
+                    prestamo=prestamo, fecha=reporte.fecha, monto=reporte.monto, tipo='pago',
+                    moneda=reporte.moneda, monto_divisa=reporte.monto_divisa,
+                    tipo_cambio=reporte.tipo_cambio,
+                    descripcion=f"Pago reportado confirmado · {reporte.comprobante}".strip(' ·'),
+                )
+                reporte.estado = PagoReportado.ESTADO_CONFIRMADO
+                prestamo.actualizar_saldo(timezone.localdate())
+                messages.success(request, "Pago confirmado y registrado.")
+            elif accion == 'rechazar':
+                reporte.estado = PagoReportado.ESTADO_RECHAZADO
+                messages.success(request, "Pago reportado marcado como rechazado.")
+            else:
+                return redirect('prestamos:conciliacion_prestamo', pk=prestamo.pk)
+            reporte.save()
+            registrar_auditoria(request.user, 'editar', 'PagoReportado', reporte.pk,
+                                f"{accion} · préstamo #{prestamo.pk} · ${reporte.monto}")
+    return redirect('prestamos:conciliacion_prestamo', pk=prestamo.pk)
+
 
 # ============================================
 # Portafolio de inversiones
