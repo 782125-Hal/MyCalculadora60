@@ -1,0 +1,173 @@
+{% extends 'base.html' %}
+
+{% block title %}Conciliación · {{ prestamo.titulo }}{% endblock %}
+
+{% block content %}
+<div class="container mt-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+            <h2 class="mb-0">Conciliación mes a mes</h2>
+            <div class="text-muted">{{ prestamo.nombre_cliente }}{% if prestamo.concepto %} — {{ prestamo.concepto }}{% endif %}
+                · al {{ fecha_actual|date:"d M Y" }}</div>
+        </div>
+        <div class="d-flex gap-1">
+            <a href="?formato=csv" class="btn btn-sm btn-outline-success">⬇ CSV</a>
+            <a href="{% url 'prestamos:detalle_prestamo' prestamo.id %}" class="btn btn-sm btn-outline-secondary">Volver al préstamo</a>
+        </div>
+    </div>
+
+    <div class="row g-2 mb-3">
+        <div class="col-6 col-md-3"><div class="border rounded p-2 h-100">
+            <div class="small text-muted">Precio</div>
+            <div class="fs-5">${{ resumen.precio|floatformat:"2g" }}</div>
+        </div></div>
+        <div class="col-6 col-md-3"><div class="border rounded p-2 h-100">
+            <div class="small text-muted">Total pagado</div>
+            <div class="fs-5">${{ resumen.total_pagado|floatformat:"2g" }}</div>
+            <div class="small text-muted">Enganche ${{ resumen.enganche|floatformat:"2g" }} + {{ resumen.num_mensualidades }} pagos ${{ resumen.mensualidades|floatformat:"2g" }}</div>
+        </div></div>
+        <div class="col-6 col-md-3"><div class="border rounded p-2 h-100">
+            <div class="small text-muted">Saldo de capital</div>
+            <div class="fs-5">${{ resumen.saldo_capital|floatformat:"2g" }}</div>
+            <div class="small text-muted">Atraso ${{ resumen.atraso|floatformat:"2g" }} · {{ resumen.cuotas_atrasadas }} de {{ resumen.cuotas_vencidas }} cuotas</div>
+        </div></div>
+        <div class="col-6 col-md-3"><div class="border rounded p-2 h-100">
+            <div class="small text-muted">Saldo total</div>
+            <div class="fs-5">${{ resumen.saldo_total|floatformat:"2g" }}</div>
+            <div class="small text-muted">Intereses: devengados ${{ resumen.intereses_devengados|floatformat:"2g" }}, pagados ${{ resumen.intereses_pagados|floatformat:"2g" }}</div>
+        </div></div>
+    </div>
+
+    <p class="text-muted small">
+        Tasa {{ prestamo.tasa_interes_anual }}% anual · {{ prestamo.get_tipo_interes_display }} ·
+        {{ prestamo.get_orden_aplicacion_display }}. Cada corte vence la cuota del mes; el atraso es lo
+        exigido acumulado menos lo pagado a capital, así que cada abono salda la cuota vencida más antigua.
+    </p>
+
+    <div class="table-responsive mb-4">
+        <table class="table table-sm table-striped align-middle">
+            <thead>
+                <tr class="text-end">
+                    <th class="text-start">#</th>
+                    <th class="text-start">Corte</th>
+                    <th>Cuota vencida</th>
+                    <th>Pagos del mes</th>
+                    <th>A capital</th>
+                    <th>A intereses</th>
+                    <th>Saldo atrasado</th>
+                    <th>Interés del mes</th>
+                    <th>Intereses pendientes</th>
+                    <th>Saldo capital</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for f in filas %}
+                <tr class="text-end{% if f.num_pagos == 0 and f.cuota > 0 %} table-warning{% endif %}">
+                    <td class="text-start">{{ f.periodo }}</td>
+                    <td class="text-start">{{ f.fecha|date:"d M Y" }}</td>
+                    <td>{{ f.cuota|floatformat:"2g" }}</td>
+                    <td>{% if f.num_pagos %}{{ f.pagos|floatformat:"2g" }}{% if f.num_pagos > 1 %} ({{ f.num_pagos }}){% endif %}{% else %}—{% endif %}</td>
+                    <td>{{ f.aplicado_capital|floatformat:"2g" }}</td>
+                    <td>{{ f.aplicado_intereses|floatformat:"2g" }}</td>
+                    <td>{{ f.atraso|floatformat:"2g" }}</td>
+                    <td>{{ f.interes|floatformat:"2g" }}</td>
+                    <td>{{ f.intereses_pendientes|floatformat:"2g" }}</td>
+                    <td>{{ f.saldo_capital|floatformat:"2g" }}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="10" class="text-center">Aún no vence ningún corte.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <h5>Pagos registrados</h5>
+    <div class="table-responsive mb-4">
+        <table class="table table-sm">
+            <thead><tr><th>Fecha</th><th>Tipo</th><th class="text-end">Pesos</th><th>Divisa</th><th>Aplicación</th><th>Descripción</th></tr></thead>
+            <tbody>
+                {% for m in pagos %}
+                <tr>
+                    <td>{{ m.fecha|date:"d M Y" }}</td>
+                    <td>{{ m.get_tipo_display }}</td>
+                    <td class="text-end">{{ m.monto|floatformat:"2g" }}</td>
+                    <td>{% if m.en_divisa %}{{ m.monto_divisa|floatformat:2 }} {{ m.moneda }} × {{ m.tipo_cambio|floatformat:4 }}{% endif %}</td>
+                    <td class="small">{{ m.aplicacion }}</td>
+                    <td class="small">{{ m.descripcion }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <h5>Pagos que el deudor reporta y no están registrados</h5>
+    <p class="text-muted small">No afectan el saldo hasta confirmarlos. Confirmar crea el pago con su fecha y comprobante.</p>
+    <div class="table-responsive">
+        <table class="table table-sm">
+            <thead><tr><th>Fecha</th><th class="text-end">Pesos</th><th>Divisa</th><th>Comprobante</th><th>Notas</th><th>Estado</th><th></th></tr></thead>
+            <tbody>
+                {% for r in reportados %}
+                <tr>
+                    <td>{{ r.fecha|date:"d M Y" }}</td>
+                    <td class="text-end">{{ r.monto|floatformat:"2g" }}</td>
+                    <td>{% if r.moneda != 'MXN' %}{{ r.monto_divisa|floatformat:2 }} {{ r.moneda }} × {{ r.tipo_cambio|floatformat:4 }}{% endif %}</td>
+                    <td class="small">{{ r.comprobante }}</td>
+                    <td class="small">{{ r.notas }}</td>
+                    <td>{{ r.get_estado_display }}</td>
+                    <td class="text-nowrap">
+                        {% if r.estado == 'pendiente' %}
+                        <form method="post" action="{% url 'prestamos:resolver_pago_reportado' r.id 'confirmar' %}" class="d-inline">
+                            {% csrf_token %}<button class="btn btn-sm btn-success">Confirmar</button>
+                        </form>
+                        <form method="post" action="{% url 'prestamos:resolver_pago_reportado' r.id 'rechazar' %}" class="d-inline">
+                            {% csrf_token %}<button class="btn btn-sm btn-outline-danger">Rechazar</button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="7" class="text-center text-muted">Sin pagos reportados.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <form method="post" action="{% url 'prestamos:registrar_pago_reportado' prestamo.id %}" class="card card-body mb-5">
+        {% csrf_token %}
+        <div class="row g-2">
+            <div class="col-6 col-md-2">
+                <label for="rep_fecha" class="form-label">Fecha</label>
+                <input type="date" name="fecha" id="rep_fecha" class="form-control" required>
+            </div>
+            <div class="col-6 col-md-2">
+                <label for="rep_moneda" class="form-label">Moneda</label>
+                <select name="moneda" id="rep_moneda" class="form-select">
+                    <option value="MXN">MXN</option>
+                    <option value="USD">USD</option>
+                </select>
+            </div>
+            <div class="col-6 col-md-2">
+                <label for="rep_divisa" class="form-label">Dólares</label>
+                <input type="number" step="0.01" min="0.01" name="monto_divisa" id="rep_divisa" class="form-control">
+            </div>
+            <div class="col-6 col-md-2">
+                <label for="rep_tc" class="form-label">Tipo de cambio</label>
+                <input type="number" step="0.000001" min="0" name="tipo_cambio" id="rep_tc" class="form-control">
+            </div>
+            <div class="col-12 col-md-4">
+                <label for="rep_monto" class="form-label">Pesos</label>
+                <input type="number" step="0.01" min="0.01" name="monto" id="rep_monto" class="form-control">
+            </div>
+            <div class="col-12 col-md-6">
+                <label for="rep_comprobante" class="form-label">Comprobante</label>
+                <input type="text" name="comprobante" id="rep_comprobante" class="form-control" placeholder="Folio, referencia o liga">
+            </div>
+            <div class="col-12 col-md-6">
+                <label for="rep_notas" class="form-label">Notas</label>
+                <input type="text" name="notas" id="rep_notas" class="form-control">
+            </div>
+        </div>
+        <div class="mt-2"><button type="submit" class="btn btn-primary">Agregar pago reportado</button></div>
+    </form>
+</div>
+{% endblock %}

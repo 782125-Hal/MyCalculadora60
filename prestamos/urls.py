@@ -26,6 +26,9 @@ from .views import (
     export_prestamos_csv,
     export_prestamo_csv,
     export_prestamo_pdf,
+    conciliacion_prestamo,
+    registrar_pago_reportado,
+    resolver_pago_reportado,
 )
 
 app_name = 'prestamos'
@@ -42,6 +45,9 @@ urlpatterns = [
     path('movimiento/<int:movimiento_id>/borrar/', borrar_movimiento, name='borrar_movimiento'),
     path('prestamo/<int:prestamo_id>/editar/', editar_prestamo, name='editar_prestamo'),
     path('prestamo/<int:prestamo_id>/borrar/', delete_prestamo, name='borrar_prestamo'),  # Use delete_prestamo
+    path('prestamo/<int:pk>/conciliacion/', conciliacion_prestamo, name='conciliacion_prestamo'),
+    path('prestamo/<int:pk>/pago-reportado/', registrar_pago_reportado, name='registrar_pago_reportado'),
+    path('pago-reportado/<int:pk>/<str:accion>/', resolver_pago_reportado, name='resolver_pago_reportado'),
     path('crear-prestamo/', crear_prestamo, name='crear_prestamo'),
     path('inversiones/', inversiones, name='inversiones'),
     path('registrar-inversion/', registrar_inversion, name='registrar_inversion'),

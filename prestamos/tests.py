@@ -28,13 +28,15 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .models import (
-    Cliente, Prestamo, Movimiento, RegistroAuditoria,
+    Cliente, Prestamo, Movimiento, PagoReportado, RegistroAuditoria,
     Inversion, MovimientoInversion,
 )
 from .calculator import (
     calculate_payment_for_term,
     calculate_term_for_payment,
     build_amortization_schedule,
+    fecha_de_corte,
+    proyectar_cuota_cubierta,
     quantize_money,
     quantize_payment,
 )
@@ -271,7 +273,7 @@ class PrestamoActualizarSaldoTest(TestCase):
         self.assertEqual(prestamo.saldo_actual, Decimal('100010.00'))
 
     def test_varios_meses_sin_pago_cobran_una_mensualidad_cada_uno(self):
-        """(b) 5 meses vencidos → 5 cargos iguales (flat), sin acumular sobre el saldo."""
+        """(b) 5 meses vencidos → el interés de cada corte cubre todo el atraso."""
         prestamo = Prestamo.objects.create(
             cliente=self.cliente, nombre_cliente="Plano 5",
             monto_original=Decimal('100000'), tasa_interes_anual=Decimal('12'),
@@ -281,11 +283,12 @@ class PrestamoActualizarSaldoTest(TestCase):
         prestamo.actualizar_saldo(self.hoy)
         cargos = list(prestamo.movimientos.filter(tipo='interes_cargo').order_by('fecha'))
         self.assertEqual(len(cargos), 5)
-        # Cada cargo es exactamente una mensualidad de interés; todos iguales (no crece).
-        for c in cargos:
-            self.assertEqual(c.monto, Decimal('10.00'))
-        # Saldo = principal + 5 * 10 (lineal, no compuesto).
-        self.assertEqual(prestamo.saldo_actual, Decimal('100050.00'))
+        # El atraso acumula una cuota por mes: 1000, 2000 … 5000 al 1 %.
+        self.assertEqual([c.monto for c in cargos],
+                         [Decimal('10.00'), Decimal('20.00'), Decimal('30.00'),
+                          Decimal('40.00'), Decimal('50.00')])
+        # Saldo = principal + 150 (simple: no se cobra interés sobre interés).
+        self.assertEqual(prestamo.saldo_actual, Decimal('100150.00'))
 
     def test_pago_mensual_cero_no_cobra_interes(self):
         """(c) pago_mensual = 0 → cargo 0; el saldo no crece por interés."""
@@ -377,7 +380,7 @@ class PrestamoInteresRetroactivoTest(TestCase):
 
     def test_f_idempotencia_dos_corridas(self):
         """(f) Dos corridas seguidas → mismo saldo y sin cargos duplicados (purga+regenera)."""
-        p = self._prestamo(meses=3)  # 3 meses sin pago → 3 cargos plenos
+        p = self._prestamo(meses=3)  # 3 meses sin pago → atraso de 1, 2 y 3 cuotas
         saldo_1 = p.actualizar_saldo(self.hoy)
         count_1 = p.movimientos.filter(tipo='interes_cargo').count()
         saldo_2 = p.actualizar_saldo(self.hoy)
@@ -385,7 +388,7 @@ class PrestamoInteresRetroactivoTest(TestCase):
         self.assertEqual(count_1, 3)
         self.assertEqual(count_2, 3)          # no se duplican
         self.assertEqual(saldo_1, saldo_2)    # idempotente
-        self.assertEqual(p.saldo_actual, Decimal('100300.00'))  # 100000 + 3 * 100
+        self.assertEqual(p.saldo_actual, Decimal('100600.00'))  # 100000 + 100 + 200 + 300
 
 
 class IntegrationSmokeTest(TestCase):
@@ -563,6 +566,8 @@ class HardeningFixesTest(TestCase):
         self.assertEqual(p.monto_original, Decimal('25000'))
         self.assertEqual(p.plazo_meses, 24)
         self.assertEqual(p.owner, self.user)
+        self.assertEqual(p.modo, 'fixed_term')
+        self.assertGreater(p.pago_mensual, 0)
 
     def test_crear_prestamo_rechaza_datos_invalidos(self):
         """Monto negativo y periodos 0 no deben crear nada."""
@@ -1723,10 +1728,11 @@ class ImportarViewTests(TestCase):
         self.assertEqual(self.prestamo.movimientos.filter(tipo='pago').count(), 2)
 
     def test_confirmar_recalcula_el_saldo(self):
+        antes = self.prestamo.actualizar_saldo()
         self._subir('fecha,monto,tipo\n2025-04-10,3975,pago\n', destino=self.prestamo.pk)
         self.client.post(reverse('prestamos:importar_confirmar'))
         self.prestamo.refresh_from_db()
-        self.assertLess(self.prestamo.saldo_actual, Decimal('408000'))
+        self.assertLess(self.prestamo.saldo_actual, antes)
 
     def test_confirmar_sin_previsualizar_no_hace_nada(self):
         r = self.client.post(reverse('prestamos:importar_confirmar'))
@@ -1767,6 +1773,18 @@ class ImportarViewTests(TestCase):
         deuda = Prestamo.objects.get(nombre_cliente='Banco')
         self.assertTrue(deuda.es_deuda)
         self.assertEqual(deuda.owner, self.user)
+
+    def test_plazo_fijo_sin_cuota_la_calcula(self):
+        contenido = ('rol,contraparte,monto,tasa,frecuencia,fecha_inicio,modo,plazo\n'
+                     'prestamo,Ana,10000,12,mensual,2026-01-01,plazo_fijo,12\n')
+        self._subir(contenido, tipo='prestamos')
+        self.client.post(reverse('prestamos:importar_confirmar'))
+        prestamo = Prestamo.objects.get(nombre_cliente='Ana')
+        self.assertEqual(prestamo.modo, 'fixed_term')
+        self.assertEqual(
+            prestamo.pago_mensual,
+            calculate_payment_for_term(Decimal('10000'), Decimal('12'), 12, 'mensual'),
+        )
 
     def test_alta_masiva_de_inversiones(self):
         contenido = ('plataforma,nombre,tipo,monto,fecha_compra,tasa,plazo_dias\n'
@@ -2059,39 +2077,33 @@ class PagosRestantesTest(TestCase):
 
 
 class PrestamoMarcoMarquezRealTest(TestCase):
-    """Caso real: préstamo #10 "Marco Marquez", datos extraídos de producción
-    el 9 oct 2026.
+    """Caso real: préstamo #10 "Marco Marquez", pagos leídos de producción el
+    7 dic 2026 (29 pagos de 13,000).
 
-    Sirve de ancla contra regresiones porque es un historial auténtico, con
-    pagos que caen unos días antes o después del corte, un fallo genuino en
-    agosto 2025 y un pago tardío tres días después del corte de agosto 2026.
+    Venta a plazos de un vehículo: precio 450,000, enganche 25,500,
+    mensualidad 13,000 con corte el 28 de cada mes desde enero 2024, interés
+    moratorio 22 % anual. Hay cinco meses sin pago: ago-2025, dic-2025,
+    jun-2026, jul-2026 y sep-2026.
 
-    LÍNEA BASE DE PRODUCCIÓN (código previo a esta rama): 6 cargos de 238.33
-    —28 ago 2025, 28 dic 2025, 28 abr 2026, 28 jun, 28 jul y 28 ago 2026— y
-    saldo 87,429.98, que cuadra exactamente con
-    450,000 − 28 × 13,000 + 6 × 238.33.
-
-    Ese resultado ocultaba el atraso: al corte del 28 sep 2026 habían vencido
-    32 períodos y Marco había hecho 27 pagos, o sea cinco cuotas (65,000) de
-    atraso. Como cada pago tardío "reiniciaba el reloj", sólo devengaban los
-    meses sin ningún depósito.
+    Reglas acordadas para este préstamo: corte fijo el 28, interés compuesto
+    sobre el atraso, cada pago liquida primero intereses y luego capital, y el
+    plan termina cuando el capital financiado llega a cero (la cuota 33 es de
+    8,500 y después no vence nada).
     """
 
     CUOTA = Decimal('13000.00')
-    CARGO = Decimal('238.33')              # 13,000 × (22 % / 12)
-    HOY = date(2026, 10, 9)
+    HOY = date(2026, 12, 7)
 
     PARAMS = dict(
         monto_original=Decimal('450000.00'),
         tasa_interes_anual=Decimal('22.00'),
         tipo_pago='mensual',
         modo='fixed_payment',
-        fecha_inicio=date(2024, 1, 29),
+        fecha_inicio=date(2024, 1, 28),
         pago_mensual=Decimal('13000.00'),
-        plazo_meses=51,
+        plazo_meses=33,
     )
 
-    # Los 28 pagos tal como están en producción.
     PAGOS = [
         date(2024, 2, 25), date(2024, 3, 25), date(2024, 4, 27), date(2024, 5, 25),
         date(2024, 6, 28), date(2024, 7, 17), date(2024, 8, 21), date(2024, 9, 28),
@@ -2100,220 +2112,422 @@ class PrestamoMarcoMarquezRealTest(TestCase):
         date(2025, 5, 23), date(2025, 6, 25), date(2025, 7, 25), date(2025, 9, 1),
         date(2025, 10, 28), date(2025, 11, 25),
         date(2026, 1, 27), date(2026, 2, 24), date(2026, 3, 24), date(2026, 4, 29),
-        date(2026, 5, 25), date(2026, 8, 31), date(2026, 10, 9),
+        date(2026, 5, 25), date(2026, 8, 31), date(2026, 10, 9), date(2026, 11, 24),
     ]
 
-    # Los 6 cargos que generaba el código anterior.
-    CARGOS_PRODUCCION = [
-        date(2025, 8, 28), date(2025, 12, 28), date(2026, 4, 28),
-        date(2026, 6, 28), date(2026, 7, 28), date(2026, 8, 28),
-    ]
-
-    def _prestamo(self, capitalizar=False):
-        p = Prestamo.objects.create(
-            nombre_cliente='Marco Marquez', capitalizar_intereses=capitalizar,
-            **self.PARAMS)
+    def _prestamo(self, enganche=True, **reglas):
+        reglas.setdefault('tipo_interes', Prestamo.TIPO_INTERES_COMPUESTO)
+        reglas.setdefault('orden_aplicacion', Prestamo.ORDEN_INTERESES_PRIMERO)
+        params = {**self.PARAMS, **reglas}
+        p = Prestamo.objects.create(nombre_cliente='Marco Marquez', **params)
+        if enganche:
+            Movimiento.objects.create(prestamo=p, fecha=params['fecha_inicio'],
+                                      monto=Decimal('25500.00'), tipo='enganche')
         for f in self.PAGOS:
-            Movimiento.objects.create(
-                prestamo=p, fecha=f, monto=self.CUOTA, tipo='pago')
+            Movimiento.objects.create(prestamo=p, fecha=f, monto=self.CUOTA, tipo='pago')
         p.actualizar_saldo(self.HOY)
         return p
 
-    def _cargos(self, p):
-        return [(m.fecha, m.monto) for m in
-                p.movimientos.filter(tipo='interes_cargo').order_by('fecha')]
+    def test_29_pagos_suman_377000(self):
+        resumen = self._prestamo().conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['num_mensualidades'], 29)
+        self.assertEqual(resumen['mensualidades'], Decimal('377000.00'))
 
-    def test_el_historial_de_entrada_es_el_de_produccion(self):
-        """Guarda: 28 pagos de 13,000. Si alguien toca la lista, el resto miente."""
-        self.assertEqual(len(self.PAGOS), 28)
-        self.assertEqual(sorted(self.PAGOS), self.PAGOS)
+    def test_total_pagado_con_enganche_402500(self):
+        resumen = self._prestamo().conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['enganche'], Decimal('25500.00'))
+        self.assertEqual(resumen['total_pagado'], Decimal('402500.00'))
 
-    def test_tabla_de_cargos_completa(self):
-        """Un cargo por cada corte sin cubrir, incluidos los ocho que faltaban."""
-        p = self._prestamo()
-        self.assertEqual(self._cargos(p), [
-            (date(2025, 8, 28), self.CARGO),   # fallo genuino: sin pago 28jul-28ago
-            (date(2025, 9, 28), self.CARGO),   # el pago del 1 sep salda agosto
-            (date(2025, 10, 28), self.CARGO),
-            (date(2025, 11, 28), self.CARGO),
-            (date(2025, 12, 28), self.CARGO),
-            (date(2026, 1, 28), self.CARGO),
-            (date(2026, 2, 28), self.CARGO),
-            (date(2026, 3, 28), self.CARGO),
-            (date(2026, 4, 28), self.CARGO),
-            (date(2026, 5, 28), self.CARGO),
-            (date(2026, 6, 28), self.CARGO),
-            (date(2026, 7, 28), self.CARGO),
-            (date(2026, 8, 28), self.CARGO),
-            (date(2026, 9, 28), self.CARGO),   # el bug reportado
+    def test_saldo_sin_intereses_47500(self):
+        """Precio − total pagado. Sin tasa, todo el pago va a capital."""
+        resumen = self._prestamo(tasa_interes_anual=Decimal('0')).conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['precio'] - resumen['total_pagado'], Decimal('47500.00'))
+        self.assertEqual(resumen['saldo_capital'], Decimal('47500.00'))
+        self.assertEqual(resumen['saldo_total'], Decimal('47500.00'))
+
+    def test_sin_enganche_registrado_sobran_25500(self):
+        """Así estaba producción: el saldo partía del precio completo."""
+        p = self._prestamo(enganche=False, tasa_interes_anual=Decimal('0'))
+        self.assertEqual(p.saldo_actual, Decimal('73000.00'))
+
+    def test_cinco_meses_sin_pago(self):
+        """Por mes calendario faltan los cinco que reporta el vendedor."""
+        meses = {(f.year, f.month) for f in self.PAGOS}
+        todos = [(2024 + (m - 1) // 12, (m - 1) % 12 + 1) for m in range(2, 2 + 34)]
+        self.assertEqual([m for m in todos if m not in meses],
+                         [(2025, 8), (2025, 12), (2026, 6), (2026, 7), (2026, 9)])
+
+    def test_ventanas_de_corte_sin_pago(self):
+        """Por ventana de corte (29 al 28) el pago del 29-abr cae en mayo y el
+        del 31-ago en septiembre: abril y agosto 2026 quedan sin pago."""
+        filas = self._prestamo().conciliar(self.HOY)['filas']
+        sin_pago = [f['fecha'] for f in filas if f['num_pagos'] == 0]
+        self.assertEqual(sin_pago, [
+            date(2025, 8, 28), date(2025, 12, 28), date(2026, 4, 28),
+            date(2026, 6, 28), date(2026, 7, 28), date(2026, 8, 28),
         ])
+        # 34 cortes del 28-feb-2024 al 28-nov-2026, todos en día 28.
+        self.assertEqual(len(filas), 34)
+        self.assertTrue(all(f['fecha'].day == 28 for f in filas))
 
-    def test_el_cargo_de_septiembre_2026_existe(self):
-        """El síntoma que originó el cambio: faltaba justo este."""
+    def test_el_plan_termina_en_la_cuota_33_de_8500(self):
+        filas = self._prestamo().conciliar(self.HOY)['filas']
+        self.assertEqual(filas[31]['cuota'], self.CUOTA)
+        self.assertEqual(filas[32]['cuota'], Decimal('8500.00'))
+        self.assertEqual(filas[32]['exigido'], Decimal('424500.00'))
+        self.assertEqual(filas[33]['cuota'], Decimal('0.00'))
+
+    def test_el_atraso_acumula_las_cuotas_vencidas(self):
+        """Con interés simple y capital primero el atraso es puro conteo de
+        cuotas: 32 vencidas de 13,000 + 8,500 − 29 pagadas = 47,500."""
+        p = self._prestamo(tipo_interes=Prestamo.TIPO_INTERES_SIMPLE,
+                           orden_aplicacion=Prestamo.ORDEN_CAPITAL_PRIMERO)
+        filas = {f['fecha']: f for f in p.conciliar(self.HOY)['filas']}
+        self.assertEqual(filas[date(2025, 8, 28)]['atraso'], Decimal('13000.00'))
+        self.assertEqual(filas[date(2025, 12, 28)]['atraso'], Decimal('26000.00'))
+        self.assertEqual(filas[date(2026, 4, 28)]['atraso'], Decimal('39000.00'))  # pago del 29
+        self.assertEqual(filas[date(2026, 8, 28)]['atraso'], Decimal('65000.00'))
+        self.assertEqual(filas[date(2026, 11, 28)]['atraso'], Decimal('47500.00'))
+        # El interés es sobre el atraso completo, no sobre una sola cuota.
+        self.assertEqual(filas[date(2026, 8, 28)]['interes'], Decimal('1191.67'))  # 65,000 × 22%/12
+        resumen = p.conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['cuotas_vencidas'], 33)
+        self.assertEqual(resumen['cuotas_atrasadas'], 4)
+
+    def test_interes_simple_no_capitaliza(self):
+        p = self._prestamo(tipo_interes=Prestamo.TIPO_INTERES_SIMPLE,
+                           orden_aplicacion=Prestamo.ORDEN_CAPITAL_PRIMERO)
+        resumen = p.conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['intereses_devengados'], Decimal('10083.34'))
+        self.assertEqual(resumen['intereses_pagados'], Decimal('0.00'))
+        self.assertEqual(p.saldo_actual, Decimal('57583.34'))  # 47,500 + 10,083.34
+
+    def test_reglas_acordadas_compuesto_intereses_primero(self):
         p = self._prestamo()
-        self.assertIn(date(2026, 9, 28), [f for f, _ in self._cargos(p)])
+        filas = {f['fecha']: f for f in p.conciliar(self.HOY)['filas']}
+        # Primer mes sin pago: 13,000 × 22 %/12.
+        self.assertEqual(filas[date(2025, 8, 28)]['interes'], Decimal('238.33'))
+        # El pago de septiembre liquida los 238.33 y el resto va a capital,
+        # así que el atraso crece a 13,238.33 y devenga 242.70.
+        sep = filas[date(2025, 9, 28)]
+        self.assertEqual(sep['aplicado_intereses'], Decimal('238.33'))
+        self.assertEqual(sep['aplicado_capital'], Decimal('12761.67'))
+        self.assertEqual(sep['atraso'], Decimal('13238.33'))
+        self.assertEqual(sep['interes'], Decimal('242.70'))
+        # Diciembre sin pago: compone sobre atraso + intereses pendientes.
+        dic = filas[date(2025, 12, 28)]
+        self.assertEqual(dic['atraso'], Decimal('26728.18'))
+        self.assertEqual(dic['interes'], Decimal('494.63'))  # (26,728.18 + 251.68) × 22%/12
 
-    def test_conserva_los_seis_cargos_que_ya_existian(self):
-        """Ninguno de los cargos de producción desaparece: sólo se agregan."""
-        generados = {f for f, _ in self._cargos(self._prestamo())}
-        self.assertTrue(set(self.CARGOS_PRODUCCION).issubset(generados))
+        resumen = p.conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['intereses_devengados'], Decimal('11131.08'))
+        self.assertEqual(resumen['intereses_pagados'], Decimal('10075.53'))
+        self.assertEqual(resumen['intereses_pendientes'], Decimal('1055.55'))
+        self.assertEqual(resumen['saldo_capital'], Decimal('57575.53'))
+        self.assertEqual(p.saldo_actual, Decimal('58631.08'))
+        # Cuadre: precio + intereses devengados − total pagado.
+        self.assertEqual(Decimal('450000') + Decimal('11131.08') - Decimal('402500'),
+                         p.saldo_actual)
 
-    def test_saldo_resultante(self):
-        """450,000 − 28 × 13,000 + 14 × 238.33 = 89,336.62 (producción: 87,429.98)."""
+    def test_los_intereses_no_vuelven_a_cero_si_el_pago_no_los_cubre(self):
+        """Un abono menor que los intereses pendientes los reduce, no los borra."""
         p = self._prestamo()
-        esperado = (self.PARAMS['monto_original']
-                    - len(self.PAGOS) * self.CUOTA
-                    + 14 * self.CARGO)
-        self.assertEqual(esperado, Decimal('89336.62'))
-        self.assertEqual(p.saldo_actual, Decimal('89336.62'))
+        Movimiento.objects.create(prestamo=p, fecha=date(2026, 12, 1),
+                                  monto=Decimal('500.00'), tipo='pago')
+        p.actualizar_saldo(self.HOY)
+        resumen = p.conciliar(self.HOY)['resumen']
+        self.assertEqual(resumen['intereses_pendientes'], Decimal('555.55'))
+        abono = p.movimientos.get(fecha=date(2026, 12, 1))
+        self.assertEqual(abono.aplicado_intereses, Decimal('500.00'))
+        self.assertEqual(abono.aplicado_capital, Decimal('0.00'))
 
-    def test_con_capitalizacion_las_rachas_sin_pago_componen(self):
-        """Mismos 14 cortes; sólo sube la base cuando hay interés sin pagar."""
-        p = self._prestamo(capitalizar=True)
-        cargos = self._cargos(p)
-        self.assertEqual([f for f, _ in cargos],
-                         [f for f, _ in self._cargos(self._prestamo())])
-        self.assertEqual(sum(m for _, m in cargos), Decimal('3371.90'))
-        self.assertEqual(p.saldo_actual, Decimal('89371.90'))
+    def test_el_reparto_queda_registrado_en_cada_pago(self):
+        p = self._prestamo()
+        pago = p.movimientos.get(fecha=date(2025, 9, 1))
+        self.assertEqual(pago.aplicado_intereses, Decimal('238.33'))
+        self.assertEqual(pago.aplicado_capital, Decimal('12761.67'))
+        self.assertIn('intereses 238.33', pago.aplicacion.lower())
+        self.assertIn('cuota 19', pago.aplicacion)   # salda la cuota vencida más antigua
+        enganche = p.movimientos.get(tipo='enganche')
+        self.assertEqual(enganche.aplicado_capital, Decimal('25500.00'))
 
-    def test_pagar_tarde_o_en_el_corte_da_el_mismo_resultado(self):
-        """La fecha exacta dentro del atraso no decide a qué período se cobra."""
-        tarde = self._cargos(self._prestamo())
-        original = list(self.PAGOS)
-        try:
-            self.PAGOS = sorted(
-                date(2026, 8, 28) if f == date(2026, 8, 31) else f for f in original)
-            a_tiempo = self._cargos(self._prestamo())
-        finally:
-            self.PAGOS = original
-        self.assertEqual(tarde, a_tiempo)
+    def test_los_cargos_persistidos_cuadran_con_la_conciliacion(self):
+        p = self._prestamo()
+        cargos = list(p.movimientos.filter(tipo='interes_cargo').order_by('fecha')
+                      .values_list('fecha', 'monto'))
+        filas = [(f['fecha'], f['interes']) for f in p.conciliar(self.HOY)['filas'] if f['interes'] > 0]
+        self.assertEqual(cargos, filas)
+
+    def test_recalcular_es_idempotente(self):
+        p = self._prestamo()
+        antes = p.saldo_actual
+        p.actualizar_saldo(self.HOY)
+        self.assertEqual(p.saldo_actual, antes)
+        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 16)
 
     def test_un_prestamo_al_corriente_no_devenga(self):
-        """Control: pagando cada corte no hay cargos, pese a la regla FIFO."""
         p = Prestamo.objects.create(nombre_cliente='Al corriente', **self.PARAMS)
-        f = self.PARAMS['fecha_inicio']
-        for _ in range(12):
-            f = f + relativedelta(months=1)
+        for n in range(1, 13):
             Movimiento.objects.create(
-                prestamo=p, fecha=f, monto=self.CUOTA, tipo='pago')
-        p.actualizar_saldo(f)
-        self.assertEqual(self._cargos(p), [])
+                prestamo=p, fecha=fecha_de_corte(self.PARAMS['fecha_inicio'], relativedelta(months=1), n),
+                monto=self.CUOTA, tipo='pago')
+        p.actualizar_saldo(date(2025, 1, 28))
+        self.assertFalse(p.movimientos.filter(tipo='interes_cargo').exists())
 
 
-class CapitalizarInteresesTest(TestCase):
-    """Interés compuesto opcional: el interés no pagado engrosa la base siguiente.
+class CortesSinDesvioTest(TestCase):
+    """El corte se cuenta desde el inicio: el día pactado no se arrastra."""
 
-    Gobernado por `Prestamo.capitalizar_intereses` (default False) para no
-    alterar los préstamos ya registrados.
+    def test_desde_el_29_de_enero_vuelve_al_29(self):
+        delta = relativedelta(months=1)
+        inicio = date(2024, 1, 29)
+        self.assertEqual(fecha_de_corte(inicio, delta, 13), date(2025, 2, 28))
+        self.assertEqual(fecha_de_corte(inicio, delta, 14), date(2025, 3, 29))
 
-    Usa un préstamo SINTÉTICO a propósito: aísla la fórmula de composición con
-    cifras redondas. El comportamiento sobre datos auténticos se verifica en
-    `PrestamoMarcoMarquezRealTest`.
-    """
+    def test_periodos_transcurridos_usa_la_misma_regla(self):
+        p = Prestamo.objects.create(
+            nombre_cliente='Corte', monto_original=Decimal('1000'),
+            tasa_interes_anual=Decimal('0'), fecha_inicio=date(2024, 1, 29))
+        self.assertEqual(p.periodos_transcurridos(date(2025, 3, 28)), 13)
+        self.assertEqual(p.periodos_transcurridos(date(2025, 3, 29)), 14)
+
+
+class InteresCompuestoTest(TestCase):
+    """Compuesto: los intereses sin pagar se suman a la base del corte siguiente."""
 
     CUOTA = Decimal('13000.00')
     INICIO = date(2026, 1, 28)
 
-    def _prestamo(self, capitalizar, pagos=()):
-        p = Prestamo.objects.create(
-            nombre_cliente='Capitaliza',
+    def _prestamo(self, tipo_interes, orden=Prestamo.ORDEN_INTERESES_PRIMERO):
+        return Prestamo.objects.create(
+            nombre_cliente='Compone',
             monto_original=Decimal('400000.00'),
-            tasa_interes_anual=Decimal('22.00'),      # 1.8333 % mensual
+            tasa_interes_anual=Decimal('22.00'),
             tipo_pago='mensual', modo='fixed_payment',
             pago_mensual=self.CUOTA, fecha_inicio=self.INICIO,
-            capitalizar_intereses=capitalizar,
+            tipo_interes=tipo_interes, orden_aplicacion=orden,
         )
-        for f in pagos:
-            Movimiento.objects.create(
-                prestamo=p, fecha=f, monto=self.CUOTA, tipo='pago')
-        return p
 
     def _cargos(self, p):
-        return [(m.fecha, m.monto)
-                for m in p.movimientos.filter(tipo='interes_cargo').order_by('fecha')]
+        return list(p.movimientos.filter(tipo='interes_cargo').order_by('fecha')
+                    .values_list('fecha', 'monto'))
 
-    def test_default_es_false(self):
-        """Un préstamo nuevo no capitaliza salvo que se active."""
-        self.assertFalse(Prestamo._meta.get_field('capitalizar_intereses').default)
+    def test_default_es_simple_e_intereses_primero(self):
+        self.assertEqual(Prestamo._meta.get_field('tipo_interes').default, 'simple')
+        self.assertEqual(Prestamo._meta.get_field('orden_aplicacion').default, 'intereses_primero')
 
-    def test_apagado_conserva_la_base_plana(self):
-        """Sin capitalizar, tres períodos sin pago cobran siempre lo mismo."""
-        p = self._prestamo(capitalizar=False)
+    def test_simple_crece_con_el_atraso_sin_componer(self):
+        p = self._prestamo(Prestamo.TIPO_INTERES_SIMPLE)
         p.actualizar_saldo(date(2026, 4, 28))
         self.assertEqual(self._cargos(p), [
-            (date(2026, 2, 28), Decimal('238.33')),
-            (date(2026, 3, 28), Decimal('238.33')),
-            (date(2026, 4, 28), Decimal('238.33')),
+            (date(2026, 2, 28), Decimal('238.33')),   # 13,000
+            (date(2026, 3, 28), Decimal('476.67')),   # 26,000
+            (date(2026, 4, 28), Decimal('715.00')),   # 39,000
         ])
 
-    def test_encendido_compone_sobre_los_intereses_acumulados(self):
-        """Cada período devenga sobre la cuota MÁS lo ya acumulado sin pagar."""
-        p = self._prestamo(capitalizar=True)
+    def test_compuesto_suma_los_intereses_pendientes(self):
+        p = self._prestamo(Prestamo.TIPO_INTERES_COMPUESTO)
         p.actualizar_saldo(date(2026, 4, 28))
         self.assertEqual(self._cargos(p), [
-            # base 13000.00                      -> 238.33
-            (date(2026, 2, 28), Decimal('238.33')),
-            # base 13000.00 + 238.33 = 13238.33  -> 242.70
-            (date(2026, 3, 28), Decimal('242.70')),
-            # base 13000.00 + 481.03 = 13481.03  -> 247.15
-            (date(2026, 4, 28), Decimal('247.15')),
+            (date(2026, 2, 28), Decimal('238.33')),   # 13,000
+            (date(2026, 3, 28), Decimal('481.04')),   # 26,000 + 238.33
+            (date(2026, 4, 28), Decimal('728.19')),   # 39,000 + 719.37
         ])
-
-    def test_la_descripcion_desglosa_la_base(self):
-        p = self._prestamo(capitalizar=True)
-        p.actualizar_saldo(date(2026, 3, 28))
         ultimo = p.movimientos.filter(tipo='interes_cargo').order_by('fecha').last()
-        self.assertEqual(
-            ultimo.descripcion,
-            'Interés sobre 13238.33 (cuota 13000.00 + intereses acumulados 238.33)',
-        )
+        self.assertEqual(ultimo.descripcion,
+                         'Interés sobre 39719.37 (atraso 39000.00 + intereses pendientes 719.37)')
 
-    def test_el_pago_liquida_primero_los_intereses(self):
-        """Cascada: intereses -> cuotas vencidas -> período en curso.
-
-        El período 1 se abona parcialmente (12,000 de 13,000): faltan 1,000 y
-        devenga 18.33. En el período 2 llega la cuota completa de 13,000 y la
-        cascada la reparte así:
-            18.33     -> intereses devengados
-            1,000.00  -> cuota vencida del período 1
-            11,981.67 -> cuota del período 2 (queda corta por 1,018.33)
-        Sin cascada el faltante sería 1,000.00 y el cargo 18.33; con ella la
-        base sube a 1,018.33 y el cargo a 18.67. Esa diferencia ES la cascada.
-        """
-        p = self._prestamo(capitalizar=True)
-        Movimiento.objects.create(
-            prestamo=p, fecha=date(2026, 2, 20),
-            monto=Decimal('12000.00'), tipo='pago')
-        Movimiento.objects.create(
-            prestamo=p, fecha=date(2026, 3, 20),
-            monto=Decimal('13000.00'), tipo='pago')
+    def test_capital_primero_deja_los_intereses_pendientes(self):
+        p = self._prestamo(Prestamo.TIPO_INTERES_SIMPLE, Prestamo.ORDEN_CAPITAL_PRIMERO)
+        Movimiento.objects.create(prestamo=p, fecha=date(2026, 3, 20),
+                                  monto=Decimal('13000.00'), tipo='pago')
         p.actualizar_saldo(date(2026, 3, 28))
-        self.assertEqual(self._cargos(p), [
-            (date(2026, 2, 28), Decimal('18.33')),   # 1000.00 * 0.0183333
-            (date(2026, 3, 28), Decimal('18.67')),   # 1018.33 * 0.0183333
-        ])
+        pago = p.movimientos.get(tipo='pago')
+        self.assertEqual(pago.aplicado_capital, Decimal('13000.00'))
+        self.assertEqual(pago.aplicado_intereses, Decimal('0.00'))
+        self.assertIn('cuota 1', pago.aplicacion)
+        resumen = p.conciliar(date(2026, 3, 28))['resumen']
+        self.assertEqual(resumen['intereses_pendientes'], Decimal('476.66'))  # 238.33 × 2
 
-    def test_el_adeudo_vencido_tiene_prioridad_sobre_la_cuota_corriente(self):
-        """Un pago tras un período en blanco salda lo vencido, no lo corriente."""
-        # Período 1 sin pago (cargo 238.33, adeudo 13,000). El pago del período 2
-        # cubre 238.33 de interés y 12,761.67 del adeudo: a la cuota corriente no
-        # llega nada, así que el período 2 devenga sobre los 13,000 completos.
-        p = self._prestamo(capitalizar=True, pagos=[date(2026, 3, 20)])
+    def test_capital_primero_cobra_intereses_con_el_excedente(self):
+        p = self._prestamo(Prestamo.TIPO_INTERES_SIMPLE, Prestamo.ORDEN_CAPITAL_PRIMERO)
+        Movimiento.objects.create(prestamo=p, fecha=date(2026, 3, 20),
+                                  monto=Decimal('26500.00'), tipo='pago')
         p.actualizar_saldo(date(2026, 3, 28))
-        self.assertEqual(self._cargos(p), [
-            (date(2026, 2, 28), Decimal('238.33')),
-            (date(2026, 3, 28), Decimal('238.33')),
-        ])
+        pago = p.movimientos.get(tipo='pago')
+        # 26,000 cubre las cuotas 1 y 2; 238.33 de intereses; 261.67 adelanta capital.
+        self.assertEqual(pago.aplicado_intereses, Decimal('238.33'))
+        self.assertEqual(pago.aplicado_capital, Decimal('26261.67'))
 
-    def test_capitalizar_no_altera_un_prestamo_al_corriente(self):
-        """Pagando puntual no hay cargos, capitalice o no."""
-        puntuales = [self.INICIO + relativedelta(months=n) for n in range(1, 4)]
-        con = self._prestamo(capitalizar=True, pagos=puntuales)
-        con.actualizar_saldo(date(2026, 4, 28))
-        sin = self._prestamo(capitalizar=False, pagos=puntuales)
-        sin.actualizar_saldo(date(2026, 4, 28))
-        self.assertEqual(self._cargos(con), [])
-        self.assertEqual(self._cargos(sin), [])
+    def test_al_corriente_no_hay_cargos(self):
+        for tipo in (Prestamo.TIPO_INTERES_SIMPLE, Prestamo.TIPO_INTERES_COMPUESTO):
+            p = self._prestamo(tipo)
+            for n in range(1, 4):
+                Movimiento.objects.create(prestamo=p, fecha=self.INICIO + relativedelta(months=n),
+                                          monto=self.CUOTA, tipo='pago')
+            p.actualizar_saldo(date(2026, 4, 28))
+            self.assertEqual(self._cargos(p), [])
+
+
+class PagoEnDolaresTest(TestCase):
+    """El pago en USD conserva dólares, tipo de cambio y pesos."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='usd', password='pw')
+        self.client.login(username='usd', password='pw')
+        self.prestamo = Prestamo.objects.create(
+            owner=self.user, nombre_cliente='Marco', monto_original=Decimal('450000'),
+            tasa_interes_anual=Decimal('22'), fecha_inicio=date(2024, 1, 28),
+            pago_mensual=Decimal('13000'))
+
+    def test_620_usd_acreditados_como_13000_implican_20_97(self):
+        form = PagoForm({'moneda': 'USD', 'monto_divisa': '620', 'monto': '13000',
+                         'fecha': '2026-11-24'})
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data['monto'], Decimal('13000'))
+        self.assertEqual(form.cleaned_data['tipo_cambio'], Decimal('20.967742'))
+        self.assertEqual(form.cleaned_data['tipo_cambio'].quantize(Decimal('0.01')), Decimal('20.97'))
+
+    def test_con_tipo_de_cambio_calcula_los_pesos(self):
+        form = PagoForm({'moneda': 'USD', 'monto_divisa': '620', 'tipo_cambio': '20.97',
+                         'fecha': '2026-11-24'})
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data['monto'], Decimal('13001.40'))
+
+    def test_usd_sin_tipo_de_cambio_ni_pesos_es_invalido(self):
+        form = PagoForm({'moneda': 'USD', 'monto_divisa': '620', 'fecha': '2026-11-24'})
+        self.assertFalse(form.is_valid())
+        self.assertIn('tipo_cambio', form.errors)
+
+    def test_mxn_ignora_los_campos_de_divisa(self):
+        form = PagoForm({'moneda': 'MXN', 'monto': '13000', 'monto_divisa': '620',
+                         'tipo_cambio': '20', 'fecha': '2026-11-24'})
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertIsNone(form.cleaned_data['monto_divisa'])
+        self.assertIsNone(form.cleaned_data['tipo_cambio'])
+
+    def test_la_vista_guarda_los_tres_datos(self):
+        self.client.post(reverse('prestamos:registrar_pago', args=[self.prestamo.pk]), {
+            'moneda': 'USD', 'monto_divisa': '620', 'monto': '13000', 'fecha': '2026-11-24'})
+        mov = self.prestamo.movimientos.get(tipo='pago')
+        self.assertEqual((mov.moneda, mov.monto_divisa, mov.tipo_cambio, mov.monto),
+                         ('USD', Decimal('620.00'), Decimal('20.967742'), Decimal('13000.00')))
+        self.assertTrue(RegistroAuditoria.objects.filter(detalle__contains='620 USD a 20.967742').exists())
+
+    def test_editar_un_pago_existente_a_dolares(self):
+        mov = Movimiento.objects.create(prestamo=self.prestamo, fecha=date(2026, 11, 24),
+                                        monto=Decimal('13000'), tipo='pago')
+        self.client.post(reverse('prestamos:editar_movimiento', args=[mov.pk]), {
+            'moneda': 'USD', 'monto_divisa': '620', 'monto': '13000', 'fecha': '2026-11-24'})
+        mov.refresh_from_db()
+        self.assertEqual(mov.tipo_cambio, Decimal('20.967742'))
+        self.assertEqual(mov.monto, Decimal('13000.00'))
+
+
+class EngancheYConciliacionViewTest(TestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='conc', password='pw')
+        self.client.login(username='conc', password='pw')
+        self.prestamo = Prestamo.objects.create(
+            owner=self.user, nombre_cliente='Marco', monto_original=Decimal('450000'),
+            tasa_interes_anual=Decimal('22'), fecha_inicio=date(2024, 1, 28),
+            pago_mensual=Decimal('13000'))
+
+    def test_registrar_enganche_desde_la_ficha(self):
+        self.client.post(reverse('prestamos:registrar_pago', args=[self.prestamo.pk]), {
+            'tipo': 'enganche', 'monto': '25500', 'fecha': '2024-01-28'})
+        mov = self.prestamo.movimientos.get(tipo='enganche')
+        self.assertEqual(mov.monto, Decimal('25500.00'))
+        r = self.client.get(reverse('prestamos:detalle_prestamo', args=[self.prestamo.pk]))
+        self.assertEqual(r.context['resumen']['enganche'], Decimal('25500.00'))
+        self.assertEqual(r.context['resumen']['financiado'], Decimal('424500.00'))
+        self.assertContains(r, 'Enganche')
+
+    def test_conciliacion_muestra_un_renglon_por_corte(self):
+        r = self.client.get(reverse('prestamos:conciliacion_prestamo', args=[self.prestamo.pk]))
+        self.assertEqual(r.status_code, 200)
+        filas = r.context['filas']
+        self.assertEqual(filas[0]['fecha'], date(2024, 2, 28))
+        self.assertEqual(filas[0]['cuota'], Decimal('13000.00'))
+
+    def test_conciliacion_en_csv(self):
+        r = self.client.get(reverse('prestamos:conciliacion_prestamo', args=[self.prestamo.pk]),
+                            {'formato': 'csv'})
+        self.assertEqual(r['Content-Type'], 'text/csv; charset=utf-8')
+        self.assertIn('Saldo atrasado', r.content.decode())
+
+    def test_conciliacion_ajena_da_404(self):
+        otro = User.objects.create_user(username='otro', password='pw')
+        self.client.login(username='otro', password='pw')
+        r = self.client.get(reverse('prestamos:conciliacion_prestamo', args=[self.prestamo.pk]))
+        self.assertEqual(r.status_code, 404)
+
+    def test_cambiar_reglas_queda_en_la_bitacora(self):
+        self.client.post(reverse('prestamos:editar_prestamo', args=[self.prestamo.pk]), {
+            'monto_original': '450000', 'tasa_interes_anual': '22', 'tipo_pago': 'mensual',
+            'tipo_interes': 'compuesto', 'orden_aplicacion': 'capital_primero'})
+        self.prestamo.refresh_from_db()
+        self.assertEqual(self.prestamo.tipo_interes, 'compuesto')
+        self.assertEqual(self.prestamo.orden_aplicacion, 'capital_primero')
+        detalle = RegistroAuditoria.objects.filter(accion='editar').latest('fecha').detalle
+        self.assertIn('orden_aplicacion: intereses_primero → capital_primero', detalle)
+
+
+class PagoReportadoTest(TestCase):
+    """Pagos que el deudor dice haber hecho: no tocan el saldo hasta confirmarse."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='rep', password='pw')
+        self.client.login(username='rep', password='pw')
+        self.prestamo = Prestamo.objects.create(
+            owner=self.user, nombre_cliente='Marco', monto_original=Decimal('450000'),
+            tasa_interes_anual=Decimal('0'), fecha_inicio=date(2024, 1, 28),
+            pago_mensual=Decimal('13000'))
+
+    def _reportar(self):
+        self.client.post(reverse('prestamos:registrar_pago_reportado', args=[self.prestamo.pk]), {
+            'fecha': '2025-08-15', 'monto': '13000', 'comprobante': 'SPEI 123456'})
+        return PagoReportado.objects.get()
+
+    def test_reportar_no_afecta_el_saldo(self):
+        reporte = self._reportar()
+        self.assertEqual(reporte.estado, 'pendiente')
+        self.assertEqual(reporte.comprobante, 'SPEI 123456')
+        self.prestamo.actualizar_saldo(date(2026, 12, 7))
+        self.assertEqual(self.prestamo.saldo_actual, Decimal('450000.00'))
+
+    def test_confirmar_crea_el_pago(self):
+        reporte = self._reportar()
+        self.client.post(reverse('prestamos:resolver_pago_reportado', args=[reporte.pk, 'confirmar']))
+        reporte.refresh_from_db()
+        self.assertEqual(reporte.estado, 'confirmado')
+        self.assertEqual(reporte.movimiento.monto, Decimal('13000.00'))
+        self.assertEqual(reporte.movimiento.fecha, date(2025, 8, 15))
+        self.assertIn('SPEI 123456', reporte.movimiento.descripcion)
+
+    def test_confirmar_dos_veces_no_duplica(self):
+        reporte = self._reportar()
+        url = reverse('prestamos:resolver_pago_reportado', args=[reporte.pk, 'confirmar'])
+        self.client.post(url)
+        self.client.post(url)
+        self.assertEqual(self.prestamo.movimientos.filter(tipo='pago').count(), 1)
+
+    def test_rechazar(self):
+        reporte = self._reportar()
+        self.client.post(reverse('prestamos:resolver_pago_reportado', args=[reporte.pk, 'rechazar']))
+        reporte.refresh_from_db()
+        self.assertEqual(reporte.estado, 'rechazado')
+        self.assertFalse(self.prestamo.movimientos.filter(tipo='pago').exists())
+
+    def test_otro_usuario_no_puede_confirmar(self):
+        reporte = self._reportar()
+        User.objects.create_user(username='ajeno', password='pw')
+        self.client.login(username='ajeno', password='pw')
+        r = self.client.post(reverse('prestamos:resolver_pago_reportado', args=[reporte.pk, 'confirmar']))
+        self.assertEqual(r.status_code, 404)
+
+
 class ZonaHorariaLocalTest(TestCase):
     """Las fechas se resuelven en la zona del usuario, no en UTC.
 
@@ -2353,12 +2567,171 @@ class ZonaHorariaLocalTest(TestCase):
         import re
         from pathlib import Path
         raiz = Path(__file__).resolve().parent
-        patron = re.compile(r'(?<![\w.])date\.today\(\)|timezone\.now\(\)\.date\(\)')
+        # También `date.today` sin paréntesis (Django lo llama al pintar el
+        # formulario) y los comandos en management/, que el glob plano no veía.
+        patron = re.compile(r'(?<![\w.])date\.today\b|timezone\.now\(\)\.date\(\)')
         ofensores = []
-        for f in raiz.glob('*.py'):
-            if f.name.startswith('test'):
+        for f in raiz.rglob('*.py'):
+            if f.name.startswith('test') or 'migrations' in f.parts:
                 continue
+            rel = f.relative_to(raiz)
             for n, linea in enumerate(f.read_text().splitlines(), 1):
                 if patron.search(linea):
-                    ofensores.append(f'{f.name}:{n}')
+                    ofensores.append(f'{rel}:{n}')
         self.assertEqual(ofensores, [], f'usar timezone.localdate() en: {ofensores}')
+
+
+class PlanCorreccionesTests(TestCase):
+    """Cubre el plan: préstamo cerrado, API, proyección y cuota calculada."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('plan_a', password='x')
+        self.otro = User.objects.create_user('plan_b', password='x')
+
+    def _prestamo(self, owner, **kwargs):
+        datos = dict(
+            owner=owner, nombre_cliente='Plan', monto_original=Decimal('5000.00'),
+            tasa_interes_anual=Decimal('0'), tipo_pago='mensual', modo='fixed_payment',
+            pago_mensual=Decimal('2500.00'), fecha_inicio=date(2026, 1, 1),
+            saldo_actual=Decimal('5000.00'),
+        )
+        datos.update(kwargs)
+        return Prestamo.objects.create(**datos)
+
+    def test_borrar_el_pago_que_liquido_restaura_el_saldo(self):
+        p = self._prestamo(self.user, monto_original=Decimal('1000.00'),
+                           pago_mensual=Decimal('1000.00'), saldo_actual=Decimal('1000.00'))
+        pago = Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 1, 15), monto=Decimal('1000.00'), tipo='pago')
+        p.actualizar_saldo(date(2026, 2, 1))
+        self.assertFalse(p.activo)
+        self.assertEqual(p.saldo_actual, Decimal('0.00'))
+        pago.delete()
+        p.actualizar_saldo(date(2026, 2, 1))
+        p.refresh_from_db()
+        self.assertEqual(p.saldo_actual, Decimal('1000.00'))
+        self.assertTrue(p.activo)
+
+    def test_editar_la_tasa_no_regresa_al_monto_original(self):
+        p = self._prestamo(self.user)
+        Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 1, 10), monto=Decimal('2500.00'), tipo='pago')
+        Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 2, 10), monto=Decimal('2500.00'), tipo='pago')
+        p.actualizar_saldo(date(2026, 3, 1))
+        self.assertFalse(p.activo)
+        p.movimientos.filter(fecha=date(2026, 2, 10)).delete()
+        self.client.force_login(self.user)
+        with mock.patch('prestamos.models.timezone.localdate', return_value=date(2026, 3, 1)):
+            resp = self.client.post(reverse('prestamos:editar_prestamo', args=[p.pk]), {
+                'monto_original': '5000.00',
+                'tasa_interes_anual': '1',
+                'tipo_pago': 'mensual',
+            })
+        self.assertEqual(resp.status_code, 302)
+        p.refresh_from_db()
+        # Queda el pago de 2,500 y el interés de la cuota no cubierta, no los 5,000.
+        self.assertEqual(p.saldo_actual, Decimal('2502.08'))
+        self.assertTrue(p.activo)
+
+    def test_api_no_reasigna_un_movimiento_a_otro_prestamo(self):
+        from rest_framework.test import APIClient
+        propio = self._prestamo(self.user, monto_original=Decimal('100'),
+                                pago_mensual=Decimal('10'), saldo_actual=Decimal('100'))
+        ajeno = self._prestamo(self.otro, nombre_cliente='Ajeno', monto_original=Decimal('50000'),
+                               pago_mensual=Decimal('1000'), saldo_actual=Decimal('50000'))
+        mov = Movimiento.objects.create(
+            prestamo=propio, fecha=date(2026, 1, 2), monto=Decimal('10.00'), tipo='pago')
+        cliente = APIClient()
+        cliente.force_authenticate(user=self.user)
+        resp = cliente.patch(f'/api/movimientos/{mov.pk}/', {
+            'prestamo': ajeno.pk, 'monto': '99999.99', 'fecha': '2026-01-02',
+            'tipo': 'incremento_capital',
+        }, format='json')
+        self.assertEqual(resp.status_code, 200)
+        mov.refresh_from_db()
+        self.assertEqual(mov.prestamo_id, propio.pk)
+        ajeno.refresh_from_db()
+        self.assertEqual(ajeno.movimientos.count(), 0)
+
+    def test_api_rechaza_cliente_de_otra_cuenta(self):
+        from rest_framework.test import APIClient
+        cliente_ajeno = Cliente.objects.create(owner=self.otro, nombre='De otro')
+        api = APIClient()
+        api.force_authenticate(user=self.user)
+        resp = api.post('/api/prestamos/', {
+            'cliente': cliente_ajeno.pk, 'nombre_cliente': 'X',
+            'monto_original': '1000.00', 'tasa_interes_anual': '0',
+            'tipo_pago': 'mensual', 'fecha_inicio': '2026-01-01',
+            'modo': 'fixed_payment', 'pago_mensual': '100.00',
+        }, format='json')
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(Prestamo.objects.filter(cliente=cliente_ajeno).exists())
+
+    def test_tabla_francesa_no_truena_si_la_cuota_no_cubre(self):
+        tabla = build_amortization_schedule(
+            monto=Decimal('100000'), tasa_anual=Decimal('24'), modo='fixed_payment',
+            tipo_pago='mensual', pago_fijo=Decimal('100'), fecha_inicio=date(2026, 1, 1),
+        )
+        self.assertEqual(tabla, [])
+
+    def test_proyeccion_baja_el_saldo_por_la_cuota_entera(self):
+        pago = calculate_payment_for_term(Decimal('100000'), Decimal('12'), 12)
+        filas = proyectar_cuota_cubierta(
+            Decimal('100000'), Decimal('12'), 'mensual', pago, date(2026, 1, 15),
+        )
+        self.assertEqual(filas[0]['interes'], Decimal('0.00'))
+        self.assertEqual(filas[0]['pago'], Decimal('8884.88'))
+        self.assertEqual(filas[0]['saldo'], Decimal('91115.12'))
+
+    def test_detalle_muestra_la_regla_del_saldo(self):
+        pago = calculate_payment_for_term(Decimal('100000'), Decimal('12'), 12)
+        p = self._prestamo(
+            self.user, monto_original=Decimal('100000'), saldo_actual=Decimal('100000'),
+            tasa_interes_anual=Decimal('12'), pago_mensual=pago, modo='fixed_term',
+            plazo_meses=12, fecha_inicio=date(2026, 1, 15),
+        )
+        Movimiento.objects.create(
+            prestamo=p, fecha=date(2026, 2, 15), monto=pago, tipo='pago')
+        self.client.force_login(self.user)
+        with mock.patch('prestamos.views.timezone.localdate', return_value=date(2026, 2, 15)):
+            resp = self.client.get(reverse('prestamos:detalle_prestamo', args=[p.pk]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Cubrir la cuota no genera interés')
+        self.assertEqual(resp.context['saldo_actual'], Decimal('91115.12'))
+        self.assertEqual(resp.context['amortizacion'][0]['saldo'], Decimal('91115.12'))
+
+    def test_alta_rechaza_un_anio_absurdo(self):
+        from .forms import RegistrarPrestamoForm
+        form = RegistrarPrestamoForm(data={
+            'rol': 'prestamo', 'nombre': 'Ana', 'monto_original': '1000',
+            'tasa_interes_anual': '10', 'tipo_pago': 'mensual',
+            'fecha_inicio': '0001-01-01', 'modo': 'fixed_payment', 'pago_mensual': '100',
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn('fecha_inicio', form.errors)
+
+    def test_el_tope_de_periodos_frena_una_fecha_vieja(self):
+        p = self._prestamo(
+            self.user, fecha_inicio=date(1, 1, 1), tasa_interes_anual=Decimal('12'),
+            pago_mensual=Decimal('1000'),
+        )
+        with mock.patch('prestamos.models.TOPE_PERIODOS', 3):
+            p.actualizar_saldo(date(2026, 6, 1))
+        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 3)
+
+    def test_pdf_con_menor_que_en_el_nombre_se_descarga(self):
+        p = self._prestamo(self.user, nombre_cliente='A<B>')
+        self.client.force_login(self.user)
+        resp = self.client.get(reverse('prestamos:export_prestamo_pdf', args=[p.pk]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp['Content-Type'], 'application/pdf')
+
+    def test_registrar_inversion_no_crea_un_prestamo(self):
+        self.client.force_login(self.user)
+        antes = Prestamo.objects.count()
+        resp = self.client.post(reverse('prestamos:registrar_inversion'), {
+            'inversionInicial': '1000', 'tasaDescuento': '7', 'anos': '5',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(Prestamo.objects.count(), antes)
