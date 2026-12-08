@@ -183,7 +183,7 @@ class PrestamoActualizarSaldoTest(TestCase):
             pago_mensual=pago_fijo if modo == 'fixed_payment' else None,
             plazo_meses=24 if modo == 'fixed_payment' else 12,
             saldo_actual=monto,
-            fecha_inicio=self.hoy - timedelta(days=40),  # para que haya varios períodos
+            fecha_inicio=self.hoy - timedelta(days=70),  # para que haya varios períodos
         )
 
     def test_actualizar_saldo_genera_intereses_si_no_hay_pagos(self):
@@ -257,13 +257,14 @@ class PrestamoActualizarSaldoTest(TestCase):
     # --- Nueva regla de negocio: interés = pago_mensual * tasa_periodo (plano) ---
 
     def test_interes_es_pago_mensual_por_tasa_plano(self):
-        """(a) Un mes vencido sin pago cobra pago_mensual * tasa_periodo, no balance * tasa."""
+        """(a) Una cuota vencida sin pago cobra pago_mensual * tasa_periodo, no
+        balance * tasa. El cargo llega en el corte siguiente a su vencimiento."""
         # monto grande para probar que el interés NO depende del balance.
         prestamo = Prestamo.objects.create(
             cliente=self.cliente, nombre_cliente="Plano 1",
             monto_original=Decimal('100000'), tasa_interes_anual=Decimal('12'),  # tasa_periodo mensual = 0.01
             tipo_pago='mensual', modo='fixed_payment', pago_mensual=Decimal('1000'),
-            saldo_actual=Decimal('100000'), fecha_inicio=self.hoy - relativedelta(months=1),
+            saldo_actual=Decimal('100000'), fecha_inicio=self.hoy - relativedelta(months=2),
         )
         prestamo.actualizar_saldo(self.hoy)
         cargos = prestamo.movimientos.filter(tipo='interes_cargo')
@@ -273,12 +274,13 @@ class PrestamoActualizarSaldoTest(TestCase):
         self.assertEqual(prestamo.saldo_actual, Decimal('100010.00'))
 
     def test_varios_meses_sin_pago_cobran_una_mensualidad_cada_uno(self):
-        """(b) 5 meses vencidos → el interés de cada corte cubre todo el atraso."""
+        """(b) 6 cortes sin pago → 5 cargos (la cuota del último corte aún no
+        genera) y cada uno cubre todo el atraso vencido."""
         prestamo = Prestamo.objects.create(
             cliente=self.cliente, nombre_cliente="Plano 5",
             monto_original=Decimal('100000'), tasa_interes_anual=Decimal('12'),
             tipo_pago='mensual', modo='fixed_payment', pago_mensual=Decimal('1000'),
-            saldo_actual=Decimal('100000'), fecha_inicio=self.hoy - relativedelta(months=5),
+            saldo_actual=Decimal('100000'), fecha_inicio=self.hoy - relativedelta(months=6),
         )
         prestamo.actualizar_saldo(self.hoy)
         cargos = list(prestamo.movimientos.filter(tipo='interes_cargo').order_by('fecha'))
@@ -351,7 +353,7 @@ class PrestamoInteresRetroactivoTest(TestCase):
 
     def test_b_pago_parcial_genera_cargo_sobre_el_faltante(self):
         """(b) Pago parcial → interés sólo sobre lo que faltó, no sobre la cuota."""
-        p = self._prestamo()
+        p = self._prestamo(meses=2)  # el faltante de la cuota 1 se cobra en el corte 2
         self._pago(p, '3000')  # abona 3000 de 10000; faltan 7000
         p.actualizar_saldo(self.hoy)
         cargos = p.movimientos.filter(tipo='interes_cargo')
@@ -370,7 +372,7 @@ class PrestamoInteresRetroactivoTest(TestCase):
 
     def test_d_pago_de_un_peso_genera_cargo(self):
         """(d) $1.00 NO es perdón: sigue habiendo cargo, sobre los 9,999 faltantes."""
-        p = self._prestamo()
+        p = self._prestamo(meses=2)
         self._pago(p, '1.00')
         p.actualizar_saldo(self.hoy)
         cargos = p.movimientos.filter(tipo='interes_cargo')
@@ -380,7 +382,7 @@ class PrestamoInteresRetroactivoTest(TestCase):
 
     def test_f_idempotencia_dos_corridas(self):
         """(f) Dos corridas seguidas → mismo saldo y sin cargos duplicados (purga+regenera)."""
-        p = self._prestamo(meses=3)  # 3 meses sin pago → atraso de 1, 2 y 3 cuotas
+        p = self._prestamo(meses=4)  # 4 cortes sin pago → interés sobre 1, 2 y 3 cuotas vencidas
         saldo_1 = p.actualizar_saldo(self.hoy)
         count_1 = p.movimientos.filter(tipo='interes_cargo').count()
         saldo_2 = p.actualizar_saldo(self.hoy)
@@ -1448,7 +1450,8 @@ class DetalleAccionesRapidasTests(TestCase):
 
 class InteresSobreFaltanteTests(TestCase):
     """El interés del período corre sobre lo que faltó por pagar, no sobre la
-    cuota entera, y se suma al capital."""
+    cuota entera, y se suma al capital. El faltante de la cuota del 10-abr se
+    cobra en el corte siguiente (17-abr)."""
 
     def _prestamo(self, tasa='10', **kw):
         datos = dict(
@@ -1464,7 +1467,7 @@ class InteresSobreFaltanteTests(TestCase):
         p = self._prestamo()
         Movimiento.objects.create(prestamo=p, fecha=date(2025, 4, 10),
                                   monto=Decimal('3000'), tipo='pago')
-        p.actualizar_saldo(date(2025, 4, 11))
+        p.actualizar_saldo(date(2025, 4, 17))
         cargo = p.movimientos.get(tipo='interes_cargo')
         # faltante 975 sobre tasa semanal 10%/52
         esperado = (Decimal('975') * Decimal('10') / Decimal('100') / Decimal('52'))
@@ -1472,7 +1475,7 @@ class InteresSobreFaltanteTests(TestCase):
 
     def test_sin_pago_el_interes_corre_sobre_la_cuota_completa(self):
         p = self._prestamo()
-        p.actualizar_saldo(date(2025, 4, 11))
+        p.actualizar_saldo(date(2025, 4, 17))
         cargo = p.movimientos.get(tipo='interes_cargo')
         esperado = (Decimal('3975') * Decimal('10') / Decimal('100') / Decimal('52'))
         self.assertEqual(cargo.monto, esperado.quantize(Decimal('0.01')))
@@ -1481,12 +1484,12 @@ class InteresSobreFaltanteTests(TestCase):
         p = self._prestamo()
         Movimiento.objects.create(prestamo=p, fecha=date(2025, 4, 10),
                                   monto=Decimal('3975'), tipo='pago')
-        p.actualizar_saldo(date(2025, 4, 11))
+        p.actualizar_saldo(date(2025, 4, 17))
         self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 0)
 
     def test_el_cargo_se_suma_al_capital(self):
         p = self._prestamo()
-        p.actualizar_saldo(date(2025, 4, 11))
+        p.actualizar_saldo(date(2025, 4, 17))
         cargo = p.movimientos.get(tipo='interes_cargo')
         self.assertEqual(p.saldo_actual, Decimal('408000') + cargo.monto)
 
@@ -1524,7 +1527,7 @@ class InteresSobreFaltanteTests(TestCase):
         for dia, monto in ((6, '2000'), (9, '1975')):
             Movimiento.objects.create(prestamo=p, fecha=date(2025, 4, dia),
                                       monto=Decimal(monto), tipo='pago')
-        p.actualizar_saldo(date(2025, 4, 11))
+        p.actualizar_saldo(date(2025, 4, 17))
         self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 0)
 
 
@@ -2188,8 +2191,9 @@ class PrestamoMarcoMarquezRealTest(TestCase):
         self.assertEqual(filas[date(2026, 4, 28)]['atraso'], Decimal('39000.00'))  # pago del 29
         self.assertEqual(filas[date(2026, 8, 28)]['atraso'], Decimal('65000.00'))
         self.assertEqual(filas[date(2026, 11, 28)]['atraso'], Decimal('47500.00'))
-        # El interés es sobre el atraso completo, no sobre una sola cuota.
-        self.assertEqual(filas[date(2026, 8, 28)]['interes'], Decimal('1191.67'))  # 65,000 × 22%/12
+        # El interés es sobre todo el atraso vencido, no sobre una sola cuota;
+        # la cuota que vence ese mismo 28-ago todavía no genera.
+        self.assertEqual(filas[date(2026, 8, 28)]['interes'], Decimal('953.33'))  # 52,000 × 22%/12
         resumen = p.conciliar(self.HOY)['resumen']
         self.assertEqual(resumen['cuotas_vencidas'], 33)
         self.assertEqual(resumen['cuotas_atrasadas'], 4)
@@ -2198,35 +2202,36 @@ class PrestamoMarcoMarquezRealTest(TestCase):
         p = self._prestamo(tipo_interes=Prestamo.TIPO_INTERES_SIMPLE,
                            orden_aplicacion=Prestamo.ORDEN_CAPITAL_PRIMERO)
         resumen = p.conciliar(self.HOY)['resumen']
-        self.assertEqual(resumen['intereses_devengados'], Decimal('10083.34'))
+        self.assertEqual(resumen['intereses_devengados'], Decimal('6590.81'))
         self.assertEqual(resumen['intereses_pagados'], Decimal('0.00'))
-        self.assertEqual(p.saldo_actual, Decimal('57583.34'))  # 47,500 + 10,083.34
+        self.assertEqual(p.saldo_actual, Decimal('54090.81'))  # 47,500 + 6,590.81
 
     def test_reglas_acordadas_compuesto_intereses_primero(self):
         p = self._prestamo()
         filas = {f['fecha']: f for f in p.conciliar(self.HOY)['filas']}
-        # Primer mes sin pago: 13,000 × 22 %/12.
-        self.assertEqual(filas[date(2025, 8, 28)]['interes'], Decimal('238.33'))
-        # El pago de septiembre liquida los 238.33 y el resto va a capital,
-        # así que el atraso crece a 13,238.33 y devenga 242.70.
-        sep = filas[date(2025, 9, 28)]
-        self.assertEqual(sep['aplicado_intereses'], Decimal('238.33'))
-        self.assertEqual(sep['aplicado_capital'], Decimal('12761.67'))
-        self.assertEqual(sep['atraso'], Decimal('13238.33'))
-        self.assertEqual(sep['interes'], Decimal('242.70'))
-        # Diciembre sin pago: compone sobre atraso + intereses pendientes.
-        dic = filas[date(2025, 12, 28)]
-        self.assertEqual(dic['atraso'], Decimal('26728.18'))
-        self.assertEqual(dic['interes'], Decimal('494.63'))  # (26,728.18 + 251.68) × 22%/12
+        # Agosto 2025 sin pago: la cuota vence ese 28 y aún no genera. El pago
+        # del 1-sep la cubre antes del corte siguiente, así que tampoco genera.
+        self.assertEqual(filas[date(2025, 8, 28)]['interes'], Decimal('0.00'))
+        self.assertEqual(filas[date(2025, 9, 28)]['interes'], Decimal('0.00'))
+        self.assertEqual(filas[date(2025, 9, 28)]['atraso'], Decimal('13000.00'))
+        # Diciembre sin pago: al 28-dic sigue sin cubrirse la cuota del 28-nov.
+        self.assertEqual(filas[date(2025, 12, 28)]['interes'], Decimal('238.33'))  # 13,000 × 22%/12
+        # El pago del 27-ene liquida los 238.33 y el resto va a capital; el
+        # atraso vencido queda en 13,238.33 y compone con lo pendiente.
+        ene = filas[date(2026, 1, 28)]
+        self.assertEqual(ene['aplicado_intereses'], Decimal('238.33'))
+        self.assertEqual(ene['aplicado_capital'], Decimal('12761.67'))
+        self.assertEqual(ene['atraso'], Decimal('26238.33'))
+        self.assertEqual(ene['interes'], Decimal('242.70'))  # 13,238.33 × 22%/12
 
         resumen = p.conciliar(self.HOY)['resumen']
-        self.assertEqual(resumen['intereses_devengados'], Decimal('11131.08'))
-        self.assertEqual(resumen['intereses_pagados'], Decimal('10075.53'))
-        self.assertEqual(resumen['intereses_pendientes'], Decimal('1055.55'))
-        self.assertEqual(resumen['saldo_capital'], Decimal('57575.53'))
-        self.assertEqual(p.saldo_actual, Decimal('58631.08'))
+        self.assertEqual(resumen['intereses_devengados'], Decimal('7068.10'))
+        self.assertEqual(resumen['intereses_pagados'], Decimal('6085.70'))
+        self.assertEqual(resumen['intereses_pendientes'], Decimal('982.40'))
+        self.assertEqual(resumen['saldo_capital'], Decimal('53585.70'))
+        self.assertEqual(p.saldo_actual, Decimal('54568.10'))
         # Cuadre: precio + intereses devengados − total pagado.
-        self.assertEqual(Decimal('450000') + Decimal('11131.08') - Decimal('402500'),
+        self.assertEqual(Decimal('450000') + Decimal('7068.10') - Decimal('402500'),
                          p.saldo_actual)
 
     def test_los_intereses_no_vuelven_a_cero_si_el_pago_no_los_cubre(self):
@@ -2236,7 +2241,7 @@ class PrestamoMarcoMarquezRealTest(TestCase):
                                   monto=Decimal('500.00'), tipo='pago')
         p.actualizar_saldo(self.HOY)
         resumen = p.conciliar(self.HOY)['resumen']
-        self.assertEqual(resumen['intereses_pendientes'], Decimal('555.55'))
+        self.assertEqual(resumen['intereses_pendientes'], Decimal('482.40'))
         abono = p.movimientos.get(fecha=date(2026, 12, 1))
         self.assertEqual(abono.aplicado_intereses, Decimal('500.00'))
         self.assertEqual(abono.aplicado_capital, Decimal('0.00'))
@@ -2244,10 +2249,13 @@ class PrestamoMarcoMarquezRealTest(TestCase):
     def test_el_reparto_queda_registrado_en_cada_pago(self):
         p = self._prestamo()
         pago = p.movimientos.get(fecha=date(2025, 9, 1))
+        self.assertEqual(pago.aplicado_intereses, Decimal('0.00'))
+        self.assertIn('cuota 19', pago.aplicacion)   # salda la cuota vencida más antigua
+        pago = p.movimientos.get(fecha=date(2026, 1, 27))
         self.assertEqual(pago.aplicado_intereses, Decimal('238.33'))
         self.assertEqual(pago.aplicado_capital, Decimal('12761.67'))
         self.assertIn('intereses 238.33', pago.aplicacion.lower())
-        self.assertIn('cuota 19', pago.aplicacion)   # salda la cuota vencida más antigua
+        self.assertIn('cuota 22', pago.aplicacion)
         enganche = p.movimientos.get(tipo='enganche')
         self.assertEqual(enganche.aplicado_capital, Decimal('25500.00'))
 
@@ -2263,7 +2271,7 @@ class PrestamoMarcoMarquezRealTest(TestCase):
         antes = p.saldo_actual
         p.actualizar_saldo(self.HOY)
         self.assertEqual(p.saldo_actual, antes)
-        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 16)
+        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 12)
 
     def test_un_prestamo_al_corriente_no_devenga(self):
         p = Prestamo.objects.create(nombre_cliente='Al corriente', **self.PARAMS)
@@ -2318,20 +2326,21 @@ class InteresCompuestoTest(TestCase):
 
     def test_simple_crece_con_el_atraso_sin_componer(self):
         p = self._prestamo(Prestamo.TIPO_INTERES_SIMPLE)
-        p.actualizar_saldo(date(2026, 4, 28))
+        p.actualizar_saldo(date(2026, 5, 28))
+        # La cuota del 28-feb empieza a generar el 28-mar.
         self.assertEqual(self._cargos(p), [
-            (date(2026, 2, 28), Decimal('238.33')),   # 13,000
-            (date(2026, 3, 28), Decimal('476.67')),   # 26,000
-            (date(2026, 4, 28), Decimal('715.00')),   # 39,000
+            (date(2026, 3, 28), Decimal('238.33')),   # 13,000
+            (date(2026, 4, 28), Decimal('476.67')),   # 26,000
+            (date(2026, 5, 28), Decimal('715.00')),   # 39,000
         ])
 
     def test_compuesto_suma_los_intereses_pendientes(self):
         p = self._prestamo(Prestamo.TIPO_INTERES_COMPUESTO)
-        p.actualizar_saldo(date(2026, 4, 28))
+        p.actualizar_saldo(date(2026, 5, 28))
         self.assertEqual(self._cargos(p), [
-            (date(2026, 2, 28), Decimal('238.33')),   # 13,000
-            (date(2026, 3, 28), Decimal('481.04')),   # 26,000 + 238.33
-            (date(2026, 4, 28), Decimal('728.19')),   # 39,000 + 719.37
+            (date(2026, 3, 28), Decimal('238.33')),   # 13,000
+            (date(2026, 4, 28), Decimal('481.04')),   # 26,000 + 238.33
+            (date(2026, 5, 28), Decimal('728.19')),   # 39,000 + 719.37
         ])
         ultimo = p.movimientos.filter(tipo='interes_cargo').order_by('fecha').last()
         self.assertEqual(ultimo.descripcion,
@@ -2339,25 +2348,38 @@ class InteresCompuestoTest(TestCase):
 
     def test_capital_primero_deja_los_intereses_pendientes(self):
         p = self._prestamo(Prestamo.TIPO_INTERES_SIMPLE, Prestamo.ORDEN_CAPITAL_PRIMERO)
-        Movimiento.objects.create(prestamo=p, fecha=date(2026, 3, 20),
+        Movimiento.objects.create(prestamo=p, fecha=date(2026, 4, 20),
                                   monto=Decimal('13000.00'), tipo='pago')
-        p.actualizar_saldo(date(2026, 3, 28))
+        p.actualizar_saldo(date(2026, 4, 28))
         pago = p.movimientos.get(tipo='pago')
         self.assertEqual(pago.aplicado_capital, Decimal('13000.00'))
         self.assertEqual(pago.aplicado_intereses, Decimal('0.00'))
         self.assertIn('cuota 1', pago.aplicacion)
-        resumen = p.conciliar(date(2026, 3, 28))['resumen']
+        resumen = p.conciliar(date(2026, 4, 28))['resumen']
         self.assertEqual(resumen['intereses_pendientes'], Decimal('476.66'))  # 238.33 × 2
 
     def test_capital_primero_cobra_intereses_con_el_excedente(self):
         p = self._prestamo(Prestamo.TIPO_INTERES_SIMPLE, Prestamo.ORDEN_CAPITAL_PRIMERO)
-        Movimiento.objects.create(prestamo=p, fecha=date(2026, 3, 20),
-                                  monto=Decimal('26500.00'), tipo='pago')
-        p.actualizar_saldo(date(2026, 3, 28))
+        Movimiento.objects.create(prestamo=p, fecha=date(2026, 4, 20),
+                                  monto=Decimal('39500.00'), tipo='pago')
+        p.actualizar_saldo(date(2026, 4, 28))
         pago = p.movimientos.get(tipo='pago')
-        # 26,000 cubre las cuotas 1 y 2; 238.33 de intereses; 261.67 adelanta capital.
+        # 39,000 cubre las cuotas 1 a 3; 238.33 paga el interés del 28-mar
+        # y 261.67 adelanta capital.
         self.assertEqual(pago.aplicado_intereses, Decimal('238.33'))
-        self.assertEqual(pago.aplicado_capital, Decimal('26261.67'))
+        self.assertEqual(pago.aplicado_capital, Decimal('39261.67'))
+
+    def test_la_cuota_genera_interes_desde_el_corte_siguiente(self):
+        p = self._prestamo(Prestamo.TIPO_INTERES_COMPUESTO)
+        p.actualizar_saldo(date(2026, 2, 28))   # vence la cuota 1, sin pago
+        self.assertEqual(self._cargos(p), [])
+        # Pagarla antes del corte siguiente evita el interés.
+        Movimiento.objects.create(prestamo=p, fecha=date(2026, 3, 27),
+                                  monto=self.CUOTA, tipo='pago')
+        p.actualizar_saldo(date(2026, 3, 28))
+        self.assertEqual(self._cargos(p), [])
+        filas = p.conciliar(date(2026, 3, 28))['filas']
+        self.assertEqual(filas[-1]['atraso'], self.CUOTA)   # la cuota 2 vence hoy
 
     def test_al_corriente_no_hay_cargos(self):
         for tipo in (Prestamo.TIPO_INTERES_SIMPLE, Prestamo.TIPO_INTERES_COMPUESTO):
@@ -2622,7 +2644,8 @@ class PlanCorreccionesTests(TestCase):
         self.assertFalse(p.activo)
         p.movimientos.filter(fecha=date(2026, 2, 10)).delete()
         self.client.force_login(self.user)
-        with mock.patch('prestamos.models.timezone.localdate', return_value=date(2026, 3, 1)):
+        # Al 1-abr la cuota no cubierta del 1-mar ya generó su primer interés.
+        with mock.patch('prestamos.models.timezone.localdate', return_value=date(2026, 4, 1)):
             resp = self.client.post(reverse('prestamos:editar_prestamo', args=[p.pk]), {
                 'monto_original': '5000.00',
                 'tasa_interes_anual': '1',
@@ -2718,7 +2741,8 @@ class PlanCorreccionesTests(TestCase):
         )
         with mock.patch('prestamos.models.TOPE_PERIODOS', 3):
             p.actualizar_saldo(date(2026, 6, 1))
-        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 3)
+        # 3 cortes; la cuota del primero empieza a generar en el segundo.
+        self.assertEqual(p.movimientos.filter(tipo='interes_cargo').count(), 2)
 
     def test_pdf_con_menor_que_en_el_nombre_se_descarga(self):
         p = self._prestamo(self.user, nombre_cliente='A<B>')
