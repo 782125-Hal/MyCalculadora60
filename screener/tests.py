@@ -127,10 +127,34 @@ class CorridaTests(TestCase):
         corrida.precios.descargar_historial.side_effect = lambda ts: self._historiales(ts)
         c = corrida.ejecutar_corrida(enviar=False)
         self.assertEqual(c.estado, CorridaScreener.ESTADO_OK, c.error)
-        self.assertEqual(len(c.resultado["ranking"]), 15)
+        # Todas son iguales y ninguna pasa el filtro de valuación: el ranking queda vacío.
+        self.assertEqual(c.resultado["ranking"], [])
         self.assertEqual(len(c.resultado["seguimiento"]), 12)
         deck = next(f for f in c.resultado["seguimiento"] if f["ticker"] == "DECK")
         self.assertTrue(deck["en_entrada"])  # precio 50 ≤ 87
+
+    @mock.patch("screener.corrida.analisis.evaluar_filtros",
+                side_effect=lambda m, datos, u, med: [{"clave": "x", "nombre": "x", "valor": 1, "detalle": "",
+                                                       "pasa": datos["nombre"] in ("T3", "T7")}])
+    @mock.patch("screener.corrida.precios.cierres_mensuales", return_value={})
+    @mock.patch("screener.corrida.fundamentales.mapa_cik", return_value={})
+    @mock.patch("screener.corrida.cargar_universo")
+    @mock.patch("screener.corrida.precios.descargar_historial")
+    @mock.patch("screener.corrida._analizar_ticker", side_effect=_falso_analisis)
+    def test_ranking_no_se_rellena(self, *_):
+        universo = {f"T{i}": {"ticker": f"T{i}", "nombre": f"T{i}", "sector": "Tech"} for i in range(20)}
+        corrida.cargar_universo.return_value = (universo, [])
+        corrida.precios.descargar_historial.side_effect = lambda ts: self._historiales(ts)
+        c = corrida.ejecutar_corrida(enviar=False)
+        self.assertEqual(sorted(f["ticker"] for f in c.resultado["ranking"]), ["T3", "T7"])
+
+    def test_correo_dice_en_revision(self):
+        c = CorridaScreener(fecha=date(2026, 12, 30), resultado={"ranking": [], "seguimiento": [], "voo": {}})
+        with mock.patch("screener.correo._enviar", side_effect=lambda asunto, html: (asunto, html)):
+            asunto, html = corrida.enviar_corrida(c)
+        self.assertTrue(asunto.startswith("[En revisión]"))
+        self.assertIn("no usar para decidir compras", html)
+        self.assertIn("Ninguna acción pasó todos los filtros", html)
 
     @mock.patch("screener.corrida.enviar_falla", return_value="Enviado")
     @mock.patch("screener.corrida.cargar_universo", return_value=({}, ["sin listas"]))
@@ -174,3 +198,4 @@ class VistasTests(TestCase):
         respuesta = self.client.get(reverse("screener:inicio"))
         self.assertContains(respuesta, "DECK")
         self.assertContains(respuesta, "No es asesoría de inversión")
+        self.assertContains(respuesta, "En revisión: no usar para decidir compras")

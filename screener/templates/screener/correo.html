@@ -1,6 +1,7 @@
 {% load screener_extras %}<!DOCTYPE html>
 <html lang="es"><body style="font-family:Arial,sans-serif;font-size:14px;color:#222">
 <h2>Screener de acciones · {{ corrida.fecha|date:"d/m/Y" }}</h2>
+<p style="background:#f8d7da;padding:10px"><strong>En revisión: no usar para decidir compras.</strong> El screener tiene errores de datos conocidos (monedas, deuda, bancos) que se están corrigiendo.</p>
 {% if r.voo.activa %}
 <p style="background:#f8d7da;padding:10px"><strong>Alerta VOO:</strong> cerró en ${{ r.voo.cierre|num:2 }}, {{ r.voo.caida|num:1 }}% abajo de su máximo de {{ r.voo.dias }} días (${{ r.voo.maximo|num:2 }}).</p>
 {% else %}
@@ -22,6 +23,8 @@
 <td>{% if f.pasa_todo %}Pasa todo{% elif f.casi %}Casi ({{ f.filtros_pasados }}/{{ f.filtros_totales }}){% else %}{{ f.filtros_pasados }}/{{ f.filtros_totales }}{% endif %}</td>
 </tr>
 <tr><td></td><td colspan="11" style="color:#666">Riesgo: {{ f.riesgo }}</td></tr>
+{% empty %}
+<tr><td colspan="12">Ninguna acción pasó todos los filtros en esta corrida.</td></tr>
 {% endfor %}
 </table>
 

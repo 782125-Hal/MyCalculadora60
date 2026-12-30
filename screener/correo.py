@@ -52,7 +52,7 @@ def _enviar(asunto, html):
 def enviar_corrida(corrida):
     html = render_to_string("screener/correo.html", {"corrida": corrida, "r": corrida.resultado})
     voo = corrida.resultado.get("voo") or {}
-    prefijo = "ALERTA VOO · " if voo.get("activa") else ""
+    prefijo = "[En revisión] " + ("ALERTA VOO · " if voo.get("activa") else "")
     return _enviar(f"{prefijo}Screener de acciones {corrida.fecha:%d/%m/%Y}", html)
 
 

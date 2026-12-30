@@ -24,7 +24,7 @@
 <h4 class="mt-4">Ranking del día</h4>
 <p class="text-muted small">
     {{ corrida.analizadas }} acciones analizadas de {{ corrida.total_universo }}; {{ corrida.pasan_todo }} pasan todos los filtros.
-    «Pasa todo» cumple cada filtro; «Casi» falla sólo uno o dos.
+    Sólo aparecen las que pasan todos los filtros; si ninguna pasa, la lista queda vacía.
 </p>
 <div class="table-responsive">
 <table class="table table-sm table-striped align-middle">
@@ -61,7 +61,7 @@
         </tr>
         <tr class="small text-muted"><td></td><td colspan="11">Riesgo principal: {{ f.riesgo }}</td></tr>
     {% empty %}
-        <tr><td colspan="12" class="text-center">Sin resultados.</td></tr>
+        <tr><td colspan="12" class="text-center">Ninguna acción pasó todos los filtros en esta corrida.</td></tr>
     {% endfor %}
     </tbody>
 </table>

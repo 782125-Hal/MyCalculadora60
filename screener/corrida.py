@@ -203,9 +203,9 @@ def _correr(corrida, u, limite):
             pass
         filas[ticker] = _fila(ticker, m, datos, u, medianas)
 
-    # El ranking siempre se llena: primero las que pasan todo, luego las de mayor puntaje.
+    # Sólo entran las que pasan todos los filtros; no se rellenan lugares con las que fallan.
     orden = sorted(filas.values(), key=lambda f: (f["pasa_todo"], f["puntaje"]), reverse=True)
-    ranking = orden[:tamano]
+    ranking = [f for f in orden if f["pasa_todo"]][:tamano]
 
     lista_seguimiento = []
     for ticker, accion in sorted(seguimiento.items()):
