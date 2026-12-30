@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+
+{% block title %}Screener de acciones - MyC60{% endblock %}
+
+{% block content %}
+<h2 class="mb-1">Screener de acciones</h2>
+<p class="text-muted">Análisis diario de acciones de EE. UU. con filtros de calidad y precio.</p>
+{% include 'screener/_menu.html' %}
+{% include 'screener/_disclaimer.html' %}
+
+{% if ultima and ultima.estado == 'error' and not historica %}
+    <div class="alert alert-danger">
+        La última corrida ({{ ultima.iniciada|date:"d/m/Y H:i" }}) falló. Se muestra la última corrida terminada.
+    </div>
+{% endif %}
+
+{% if corrida %}
+    <p class="small text-muted">
+        {% if historica %}Corrida del{% else %}Última corrida:{% endif %}
+        {{ corrida.fecha|date:"d/m/Y" }} · terminada {{ corrida.terminada|date:"d/m/Y H:i" }} ·
+        {{ corrida.duracion_segundos|floatformat:0 }} s · correo: {{ corrida.correo_estado }}
+    </p>
+    {% include 'screener/_resultados.html' %}
+{% else %}
+    <div class="alert alert-info">
+        Todavía no hay una corrida terminada. La corrida automática es cada día hábil de la bolsa de
+        EE. UU. a la 1:30 pm (hora de Tijuana). También se puede lanzar con
+        <code>python manage.py correr_screener</code>.
+    </div>
+{% endif %}
+{% endblock %}

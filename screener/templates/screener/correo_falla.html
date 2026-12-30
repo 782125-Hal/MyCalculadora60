@@ -1,0 +1,7 @@
+<!DOCTYPE html>
+<html lang="es"><body style="font-family:Arial,sans-serif">
+<h3>El screener de acciones falló</h3>
+<p>La corrida del {{ corrida.fecha|date:"d/m/Y" }} no pudo terminar.</p>
+<p><strong>Motivo:</strong> {{ corrida.error|truncatechars:400 }}</p>
+<p>La sección del screener en MyC60 sigue mostrando la última corrida terminada.</p>
+</body></html>

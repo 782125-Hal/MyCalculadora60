@@ -1,0 +1,40 @@
+{% extends 'base.html' %}
+
+{% block title %}Metodología del screener - MyC60{% endblock %}
+
+{% block content %}
+<h2>Metodología y fuentes</h2>
+{% include 'screener/_menu.html' %}
+{% include 'screener/_disclaimer.html' %}
+
+<h5>Universo</h5>
+<p>Se revisan las acciones del S&amp;P 500, del Nasdaq 100 y del S&amp;P 400 (empresas medianas), más la lista de seguimiento.</p>
+
+<h5>Filtros</h5>
+<p>Cada filtro usa los umbrales de la página de Ajustes. Una acción «pasa todo» si cumple todos los filtros y es «casi» si falla uno o dos.
+El puntaje (0 a 100) combina los filtros cumplidos con la calidad de las métricas y el descuento frente al valor estimado, así el ranking nunca queda vacío.</p>
+
+<h5>Valor intrínseco</h5>
+<p>Es el promedio de dos estimaciones sobre el flujo de caja libre normalizado (la mediana de los últimos 5 años):</p>
+<ul>
+    <li><strong>Flujo descontado:</strong> el flujo por acción crece 10 años al ritmo histórico del flujo libre (acotado entre 0% y el tope configurado),
+        se descuenta a la tasa configurada y se suma un valor final con crecimiento perpetuo. Se resta la deuda neta por acción.</li>
+    <li><strong>Múltiplo:</strong> flujo normalizado por acción multiplicado por el múltiplo configurado.</li>
+</ul>
+<p>El precio de entrada sugerido es el valor intrínseco menos el margen de seguridad configurado (25% por defecto).</p>
+
+<h5>Riesgo principal</h5>
+<p>Se elige con reglas fijas: flujo libre negativo, deuda alta, margen operativo en caída, pérdidas recientes, caída fuerte desde el máximo,
+valuación exigente, sector cíclico o diferencia de moneda entre reporte y cotización.</p>
+
+<h5>Alerta de VOO</h5>
+<p>Avisa cuando el último cierre de VOO está el porcentaje configurado (5% por defecto) abajo del cierre más alto de los últimos días hábiles configurados.</p>
+
+<h5>Fuente de cada dato</h5>
+<table class="table table-sm">
+    <thead><tr><th>Dato</th><th>Fuente</th></tr></thead>
+    <tbody>{% for dato, fuente in fuentes %}<tr><td>{{ dato }}</td><td>{{ fuente }}</td></tr>{% endfor %}</tbody>
+</table>
+<p class="small text-muted">Definiciones: ROE = utilidad neta / capital contable. ROIC = utilidad operativa × (1 − tasa de impuesto) / (capital + deuda − efectivo).
+Flujo libre = flujo operativo − inversiones en activos. Deuda neta = deuda total − efectivo.</p>
+{% endblock %}

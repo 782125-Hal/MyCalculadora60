@@ -1,0 +1,122 @@
+{% load screener_extras %}
+
+{% if r.avisos %}
+    <div class="alert alert-warning small">
+        {% for a in r.avisos %}<div>{{ a }}</div>{% endfor %}
+    </div>
+{% endif %}
+
+{% if r.voo.disponible %}
+    {% if r.voo.activa %}
+        <div class="alert alert-danger">
+            <strong>Alerta VOO:</strong> cerró en ${{ r.voo.cierre|num:2 }} el {{ r.voo.fecha }},
+            {{ r.voo.caida|num:1 }}% abajo de su cierre más alto de los últimos {{ r.voo.dias }} días hábiles
+            (${{ r.voo.maximo|num:2 }} el {{ r.voo.fecha_maximo }}). El umbral de alerta es {{ r.voo.umbral|num:1 }}%.
+        </div>
+    {% else %}
+        <div class="alert alert-success py-2 small">
+            VOO: cierre ${{ r.voo.cierre|num:2 }} el {{ r.voo.fecha }}, {{ r.voo.caida|num:1 }}% abajo de su máximo
+            de {{ r.voo.dias }} días. Sin alerta (umbral {{ r.voo.umbral|num:1 }}%).
+        </div>
+    {% endif %}
+{% endif %}
+
+<h4 class="mt-4">Ranking del día</h4>
+<p class="text-muted small">
+    {{ corrida.analizadas }} acciones analizadas de {{ corrida.total_universo }}; {{ corrida.pasan_todo }} pasan todos los filtros.
+    «Pasa todo» cumple cada filtro; «Casi» falla sólo uno o dos.
+</p>
+<div class="table-responsive">
+<table class="table table-sm table-striped align-middle">
+    <thead>
+        <tr>
+            <th>#</th><th>Acción</th><th class="text-end">Precio</th><th class="text-end">Bajo máx. 52s</th>
+            <th class="text-end">P/E adel.</th><th class="text-end">Flujo libre/precio</th><th class="text-end">ROE</th>
+            <th class="text-end">ROIC</th><th class="text-end">Valor intrínseco</th><th class="text-end">Precio de entrada</th>
+            <th class="text-end">Puntaje</th><th>Estado</th>
+        </tr>
+    </thead>
+    <tbody>
+    {% for f in r.ranking %}
+        <tr>
+            <td>{{ forloop.counter }}</td>
+            <td>
+                <a href="{% url 'screener:accion' f.ticker %}"><strong>{{ f.ticker }}</strong></a>
+                <div class="small text-muted">{{ f.nombre|truncatechars:28 }}</div>
+            </td>
+            <td class="text-end">${{ f.precio|num:2 }}</td>
+            <td class="text-end">{{ f.caida_desde_maximo|num:1 }}%</td>
+            <td class="text-end">{{ f.forward_pe|num:1 }}</td>
+            <td class="text-end">{{ f.fcf_yield|num:1 }}%</td>
+            <td class="text-end">{{ f.roe|num:1 }}%</td>
+            <td class="text-end">{{ f.roic|num:1 }}%</td>
+            <td class="text-end">{% if f.valor_intrinseco %}${{ f.valor_intrinseco|num:2 }}{% else %}—{% endif %}</td>
+            <td class="text-end">{% if f.precio_entrada %}${{ f.precio_entrada|num:2 }}{% else %}—{% endif %}</td>
+            <td class="text-end">{{ f.puntaje|num:1 }}</td>
+            <td>
+                {% if f.pasa_todo %}<span class="badge bg-success">Pasa todo</span>
+                {% elif f.casi %}<span class="badge bg-warning text-dark">Casi ({{ f.filtros_pasados }}/{{ f.filtros_totales }})</span>
+                {% else %}<span class="badge bg-secondary">{{ f.filtros_pasados }}/{{ f.filtros_totales }}</span>{% endif %}
+            </td>
+        </tr>
+        <tr class="small text-muted"><td></td><td colspan="11">Riesgo principal: {{ f.riesgo }}</td></tr>
+    {% empty %}
+        <tr><td colspan="12" class="text-center">Sin resultados.</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+
+<h4 class="mt-4">Lista de seguimiento</h4>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+    <thead>
+        <tr>
+            <th>Acción</th><th class="text-end">Precio</th><th class="text-end">Bajo máx. 52s</th>
+            <th class="text-end">P/E adel.</th><th class="text-end">Flujo libre/precio</th><th class="text-end">ROE</th>
+            <th class="text-end">Entrada</th><th class="text-end">Puntaje</th><th>Filtros</th><th></th>
+        </tr>
+    </thead>
+    <tbody>
+    {% for f in r.seguimiento %}
+        <tr class="{% if f.en_entrada %}table-success{% endif %}">
+            <td><a href="{% url 'screener:accion' f.ticker %}"><strong>{{ f.ticker }}</strong></a></td>
+            {% if f.sin_datos %}
+                <td colspan="8" class="text-muted">Sin datos suficientes en esta corrida.</td>
+            {% else %}
+                <td class="text-end">${{ f.precio|num:2 }}</td>
+                <td class="text-end">{{ f.caida_desde_maximo|num:1 }}%</td>
+                <td class="text-end">{{ f.forward_pe|num:1 }}</td>
+                <td class="text-end">{{ f.fcf_yield|num:1 }}%</td>
+                <td class="text-end">{{ f.roe|num:1 }}%</td>
+                <td class="text-end">
+                    {% if f.entrada_max %}
+                        {% if f.entrada_min != f.entrada_max %}${{ f.entrada_min|num:2 }}–{% endif %}${{ f.entrada_max|num:2 }}
+                    {% else %}—{% endif %}
+                </td>
+                <td class="text-end">{{ f.puntaje|num:1 }}</td>
+                <td>{{ f.filtros_pasados }}/{{ f.filtros_totales }}</td>
+            {% endif %}
+            <td>{% if f.en_entrada %}<span class="badge bg-success">En precio de entrada</span>{% endif %}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+
+{% if r.pasan_todo %}
+    <p class="small"><strong>Pasan todos los filtros:</strong> {{ r.pasan_todo|join:", " }}</p>
+{% endif %}
+{% if r.casi %}
+    <p class="small"><strong>Casi (fallan uno o dos filtros):</strong> {{ r.casi|join:", " }}</p>
+{% endif %}
+
+<details class="small text-muted mt-3">
+    <summary>Datos omitidos y fuentes ({{ corrida.omitidas }} acciones omitidas)</summary>
+    <p class="mt-2">Estados financieros por fuente:
+        {% for fuente, n in r.fuentes_estados.items %}{{ fuente|default:"sin fuente" }}: {{ n }}{% if not forloop.last %}; {% endif %}{% endfor %}.
+    </p>
+    <ul>
+        {% for o in r.omitidas %}<li>{{ o.ticker }}: {{ o.motivo }}</li>{% endfor %}
+    </ul>
+</details>

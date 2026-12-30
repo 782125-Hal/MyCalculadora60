@@ -1,0 +1,33 @@
+{% extends 'base.html' %}
+
+{% block title %}Historial del screener - MyC60{% endblock %}
+
+{% block content %}
+<h2>Historial del screener</h2>
+{% include 'screener/_menu.html' %}
+{% include 'screener/_disclaimer.html' %}
+<div class="table-responsive">
+<table class="table table-sm table-striped">
+    <thead>
+        <tr><th>Fecha</th><th>Estado</th><th class="text-end">Analizadas</th><th class="text-end">Pasan todo</th>
+            <th>Primer lugar</th><th>Alerta VOO</th><th>Correo</th><th></th></tr>
+    </thead>
+    <tbody>
+    {% for c in corridas %}
+        <tr>
+            <td>{{ c.fecha|date:"d/m/Y" }}<div class="small text-muted">{{ c.iniciada|date:"H:i" }} · {{ c.origen }}</div></td>
+            <td>{{ c.get_estado_display }}</td>
+            <td class="text-end">{{ c.analizadas }}</td>
+            <td class="text-end">{{ c.pasan_todo }}</td>
+            <td>{% with primero=c.resultado.ranking.0 %}{% if primero %}{{ primero.ticker }} ({{ primero.puntaje }}){% else %}—{% endif %}{% endwith %}</td>
+            <td>{% if c.resultado.voo.activa %}<span class="badge bg-danger">Sí</span>{% else %}No{% endif %}</td>
+            <td class="small">{{ c.correo_estado }}</td>
+            <td><a href="{% url 'screener:detalle' c.pk %}" class="btn btn-sm btn-outline-primary">Ver</a></td>
+        </tr>
+    {% empty %}
+        <tr><td colspan="8" class="text-center">Aún no hay corridas.</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% endblock %}

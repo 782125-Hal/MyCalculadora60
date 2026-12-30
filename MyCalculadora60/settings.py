@@ -64,6 +64,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "prestamos",
+    "screener",  # Screener diario de acciones (sólo análisis)
     "rest_framework",
     "axes",  # Rate limiting / bloqueo de fuerza bruta en el login
 ]
@@ -172,6 +173,7 @@ LOGGING = {
     'root': {'handlers': ['console'], 'level': 'WARNING'},
     'loggers': {
         'prestamos': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'screener': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
     },
 }
 

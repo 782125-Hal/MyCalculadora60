@@ -1,0 +1,62 @@
+{% extends 'base.html' %}
+
+{% block title %}Ajustes del screener - MyC60{% endblock %}
+
+{% block content %}
+<h2>Ajustes del screener</h2>
+{% include 'screener/_menu.html' %}
+
+<form method="post" class="card mb-4">
+    {% csrf_token %}
+    <div class="card-header">Umbrales de los filtros</div>
+    <div class="card-body">
+        <div class="row">
+        {% for c in campos %}
+            <div class="col-md-6 mb-3">
+                <label class="form-label" for="{{ c.clave }}">{{ c.etiqueta }}</label>
+                <input class="form-control" type="text" inputmode="decimal" id="{{ c.clave }}" name="{{ c.clave }}" value="{{ c.valor }}">
+                <div class="form-text">{{ c.ayuda }}</div>
+            </div>
+        {% endfor %}
+        </div>
+        <div class="form-check mb-3">
+            <input class="form-check-input" type="checkbox" id="enviar_correo" name="enviar_correo" {% if config.enviar_correo %}checked{% endif %}>
+            <label class="form-check-label" for="enviar_correo">Enviar el reporte diario por correo</label>
+        </div>
+        <button class="btn btn-primary" type="submit">Guardar ajustes</button>
+    </div>
+</form>
+
+<div class="card mb-4">
+    <div class="card-header">Lista de seguimiento</div>
+    <div class="card-body">
+        <table class="table table-sm">
+            <thead><tr><th>Ticker</th><th>Entrada desde</th><th>Entrada hasta</th><th>Nota</th><th></th></tr></thead>
+            <tbody>
+            {% for a in seguimiento %}
+                <tr>
+                    <td>{{ a.ticker }}</td>
+                    <td>{{ a.entrada_min|default:"—" }}</td>
+                    <td>{{ a.entrada_max|default:"—" }}</td>
+                    <td class="small">{{ a.nota }}</td>
+                    <td>
+                        <form method="post" action="{% url 'screener:quitar_seguimiento' a.pk %}">
+                            {% csrf_token %}
+                            <button class="btn btn-sm btn-outline-danger">Quitar</button>
+                        </form>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        <form method="post" action="{% url 'screener:agregar_seguimiento' %}" class="row g-2 align-items-end">
+            {% csrf_token %}
+            <div class="col-md-2"><label class="form-label">Ticker</label><input class="form-control" name="ticker" required></div>
+            <div class="col-md-2"><label class="form-label">Entrada desde</label><input class="form-control" name="entrada_min"></div>
+            <div class="col-md-2"><label class="form-label">Entrada hasta</label><input class="form-control" name="entrada_max"></div>
+            <div class="col-md-4"><label class="form-label">Nota</label><input class="form-control" name="nota"></div>
+            <div class="col-md-2"><button class="btn btn-success w-100">Agregar</button></div>
+        </form>
+    </div>
+</div>
+{% endblock %}
