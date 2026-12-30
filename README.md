@@ -119,6 +119,59 @@ La aritmética vive en [`prestamos/portafolio.py`](prestamos/portafolio.py), en 
 
 ---
 
+## Screener diario de acciones
+
+Sección `/screener/` que analiza cada día hábil de la bolsa de EE. UU. las acciones
+del S&P 500, Nasdaq 100 y S&P 400, más una lista de seguimiento. **Sólo analiza**:
+no compra, no vende y no se conecta a ningún intermediario. No es asesoría de inversión.
+
+- **Ranking** de 10 a 15 acciones con precio, métricas clave, valor intrínseco
+  estimado, precio de entrada sugerido (valor intrínseco menos 25%) y riesgo principal.
+  Marca cuáles pasan todos los filtros y cuáles fallan sólo uno o dos.
+- **Alerta de VOO** si cierra 5% o más abajo de su cierre más alto de los últimos 7 días hábiles.
+- **Lista de seguimiento** con precio, distancia al máximo de 52 semanas y aviso
+  cuando una acción llega a su precio de entrada.
+- **Historial** de corridas, **Ajustes** para cambiar cada umbral y **Metodología**
+  con la fuente de cada dato.
+
+### Fuentes de datos (gratuitas)
+
+| Dato | Fuente |
+|---|---|
+| Precios, máximo de 52 semanas, P/E adelantado | Yahoo Finance (`yfinance`) |
+| Estados financieros anuales | SEC EDGAR `companyfacts` (10-K y 20-F), con Yahoo Finance como respaldo |
+| Listas de índices | Wikipedia, en caché 7 días |
+
+Las respuestas se guardan en la tabla `screener_cachedatos`, las descargas llevan
+pausas y reintentos, y una acción sin datos suficientes se omite y se reporta.
+
+### Valor intrínseco
+
+Promedio de dos cálculos sobre el flujo de caja libre normalizado (mediana de 5 años):
+un flujo descontado a 10 años (crecimiento histórico acotado, tasa de descuento y
+crecimiento perpetuo configurables, menos deuda neta) y el flujo por acción por un
+múltiplo configurable (20 por defecto).
+
+### Corrida automática en Railway
+
+Igual que `cerrar_periodos`, hace falta un servicio aparte con este mismo repo:
+
+| Ajuste | Valor |
+|---|---|
+| Config-as-code file path | `/railway.screener.json` |
+| Variables | `DATABASE_URL` y `SECRET_KEY` del servicio web, más `BREVO_API_KEY` y `BREVO_REMITENTE` |
+
+El cron dispara a las 20:30 y 21:30 UTC de lunes a viernes. `--si-toca` corre sólo
+cuando en Tijuana son entre la 1:30 y las 2:15 pm (20:30 UTC en verano, 21:30 UTC
+en invierno) y es día hábil en NYSE; el otro disparo termina sin hacer nada.
+
+```bash
+python manage.py correr_screener               # corre y envía el correo
+python manage.py correr_screener --sin-correo  # corre sin enviar
+```
+
+---
+
 ## API REST
 
 El browser de la API está disponible en `/api/` cuando el servidor está corriendo.

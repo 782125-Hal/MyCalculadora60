@@ -15,3 +15,7 @@ sqlparse==0.6.1
 uvicorn==0.43.0
 whitenoise==6.12.0
 reportlab==4.0.4  # Para generación de PDFs (Fase 3)
+lxml==6.2.1
+pandas==3.1.2
+requests==2.34.2
+yfinance==1.9.0

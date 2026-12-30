@@ -1,0 +1,39 @@
+{% extends 'base.html' %}
+{% load screener_extras %}
+
+{% block title %}{{ ticker }} - Screener - MyC60{% endblock %}
+
+{% block content %}
+<h2>{{ ticker }}{% if fila.nombre %} · {{ fila.nombre }}{% endif %}</h2>
+{% include 'screener/_menu.html' %}
+{% include 'screener/_disclaimer.html' %}
+
+{% if not fila or fila.sin_datos %}
+    <div class="alert alert-info">{{ ticker }} no aparece en la última corrida. Puede que no esté en el universo o que le falten datos.</div>
+{% else %}
+    <p class="text-muted small">Sector: {{ fila.sector }} · Precio al {{ fila.fecha_precio }} · Estados financieros: {{ fila.fuente_estados }}</p>
+    <div class="row mb-3">
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Precio</h6><h4>${{ fila.precio|num:2 }}</h4></div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Valor intrínseco estimado</h6><h4>{% if fila.valor_intrinseco %}${{ fila.valor_intrinseco|num:2 }}{% else %}—{% endif %}</h4></div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Precio de entrada sugerido</h6><h4>{% if fila.precio_entrada %}${{ fila.precio_entrada|num:2 }}{% else %}—{% endif %}</h4></div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Puntaje</h6><h4>{{ fila.puntaje|num:1 }}</h4></div></div></div>
+    </div>
+    <p><strong>Riesgo principal:</strong> {{ fila.riesgo }}</p>
+    <p class="small text-muted">Valuación por flujo descontado: {% if fila.valor_dcf %}${{ fila.valor_dcf|num:2 }}{% else %}—{% endif %} ·
+       Valuación por múltiplo del flujo normalizado: {% if fila.valor_multiplo %}${{ fila.valor_multiplo|num:2 }}{% else %}—{% endif %}</p>
+
+    <h5>Filtros</h5>
+    <table class="table table-sm">
+        <thead><tr><th>Filtro</th><th>Resultado</th><th>Detalle</th></tr></thead>
+        <tbody>
+        {% for f in fila.filtros %}
+            <tr>
+                <td>{{ f.nombre }}</td>
+                <td>{% if f.pasa %}<span class="badge bg-success">Pasa</span>{% else %}<span class="badge bg-danger">No pasa</span>{% endif %}</td>
+                <td class="small">{{ f.detalle }}</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+{% endif %}
+{% endblock %}

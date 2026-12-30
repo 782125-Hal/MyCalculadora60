@@ -32,5 +32,6 @@ urlpatterns = [
 
     path('prestamos/', include('prestamos.urls', namespace='prestamos')),
     path('api/', include('prestamos.api_urls')),
+    path('screener/', include('screener.urls', namespace='screener')),
     path('', views.home, name='home'),  # Ruta raíz usando la vista home de prestamos
 ]

@@ -1,0 +1,44 @@
+{% load screener_extras %}<!DOCTYPE html>
+<html lang="es"><body style="font-family:Arial,sans-serif;font-size:14px;color:#222">
+<h2>Screener de acciones · {{ corrida.fecha|date:"d/m/Y" }}</h2>
+{% if r.voo.activa %}
+<p style="background:#f8d7da;padding:10px"><strong>Alerta VOO:</strong> cerró en ${{ r.voo.cierre|num:2 }}, {{ r.voo.caida|num:1 }}% abajo de su máximo de {{ r.voo.dias }} días (${{ r.voo.maximo|num:2 }}).</p>
+{% else %}
+<p>VOO: ${{ r.voo.cierre|num:2 }}, {{ r.voo.caida|num:1 }}% abajo de su máximo de {{ r.voo.dias }} días. Sin alerta.</p>
+{% endif %}
+<p>{{ corrida.analizadas }} acciones analizadas; {{ corrida.pasan_todo }} pasan todos los filtros.</p>
+
+<h3>Ranking del día</h3>
+<table border="1" cellpadding="4" style="border-collapse:collapse;font-size:12px">
+<tr><th>#</th><th>Acción</th><th>Precio</th><th>Bajo máx.</th><th>P/E adel.</th><th>FCF/precio</th><th>ROE</th><th>ROIC</th><th>Valor intrínseco</th><th>Entrada</th><th>Puntaje</th><th>Estado</th></tr>
+{% for f in r.ranking %}
+<tr>
+<td>{{ forloop.counter }}</td><td><strong>{{ f.ticker }}</strong> {{ f.nombre|truncatechars:24 }}</td>
+<td>${{ f.precio|num:2 }}</td><td>{{ f.caida_desde_maximo|num:1 }}%</td><td>{{ f.forward_pe|num:1 }}</td><td>{{ f.fcf_yield|num:1 }}%</td>
+<td>{{ f.roe|num:1 }}%</td><td>{{ f.roic|num:1 }}%</td>
+<td>{% if f.valor_intrinseco %}${{ f.valor_intrinseco|num:2 }}{% else %}—{% endif %}</td>
+<td>{% if f.precio_entrada %}${{ f.precio_entrada|num:2 }}{% else %}—{% endif %}</td>
+<td>{{ f.puntaje|num:1 }}</td>
+<td>{% if f.pasa_todo %}Pasa todo{% elif f.casi %}Casi ({{ f.filtros_pasados }}/{{ f.filtros_totales }}){% else %}{{ f.filtros_pasados }}/{{ f.filtros_totales }}{% endif %}</td>
+</tr>
+<tr><td></td><td colspan="11" style="color:#666">Riesgo: {{ f.riesgo }}</td></tr>
+{% endfor %}
+</table>
+
+<h3>Lista de seguimiento</h3>
+<table border="1" cellpadding="4" style="border-collapse:collapse;font-size:12px">
+<tr><th>Acción</th><th>Precio</th><th>Bajo máx.</th><th>P/E adel.</th><th>FCF/precio</th><th>ROE</th><th>Entrada</th><th>Puntaje</th><th></th></tr>
+{% for f in r.seguimiento %}
+<tr{% if f.en_entrada %} style="background:#d1e7dd"{% endif %}>
+<td><strong>{{ f.ticker }}</strong></td>
+{% if f.sin_datos %}<td colspan="8">Sin datos</td>{% else %}
+<td>${{ f.precio|num:2 }}</td><td>{{ f.caida_desde_maximo|num:1 }}%</td><td>{{ f.forward_pe|num:1 }}</td><td>{{ f.fcf_yield|num:1 }}%</td>
+<td>{{ f.roe|num:1 }}%</td><td>{% if f.entrada_max %}${{ f.entrada_max|num:2 }}{% else %}—{% endif %}</td><td>{{ f.puntaje|num:1 }}</td>
+<td>{% if f.en_entrada %}En precio de entrada{% endif %}</td>{% endif %}
+</tr>
+{% endfor %}
+</table>
+
+<p style="color:#666;font-size:12px;margin-top:20px">Aviso: este correo es sólo un análisis informativo con datos públicos (Yahoo Finance, SEC EDGAR y Wikipedia).
+No es asesoría de inversión, no recomienda comprar ni vender y no se conecta a ningún intermediario bursátil.</p>
+</body></html>
