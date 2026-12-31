@@ -8,7 +8,25 @@
 {% include 'screener/_disclaimer.html' %}
 
 <h5>Universo</h5>
-<p>Se revisan las acciones del S&amp;P 500, del Nasdaq 100 y del S&amp;P 400 (empresas medianas), más la lista de seguimiento.</p>
+<p>Se revisan las acciones del S&amp;P 500, del Nasdaq 100, del S&amp;P 400 (empresas medianas) y del IPC de la BMV, más las emisoras
+agregadas en Ajustes y la lista de seguimiento. La misma empresa con varias clases o listados (GOOG y GOOGL, un ADR y su serie en la BMV)
+se analiza una sola vez, con la clase más operada. Se excluyen las emisoras bajo la capitalización y la liquidez mínimas de Ajustes.</p>
+<p>Bancos, aseguradoras, intermediarios financieros con balance propio y REITs/FIBRAS se excluyen por ahora, con aviso:
+el flujo libre, la deuda neta/EBITDA y el margen bruto no les aplican.</p>
+
+<h5>Datos</h5>
+<ul>
+    <li><strong>Una sola fuente por emisora.</strong> SEC EDGAR si está completa y al día; si no, Yahoo Finance con confianza baja y el motivo a la vista.
+        Nunca se mezclan fuentes ni monedas en una serie. Las emisoras de la BMV con datos sólo de Yahoo no pasan de «vigilar» hasta confirmar sus cifras.</li>
+    <li><strong>Moneda:</strong> la de los estados financieros de la empresa, no la traducción de conveniencia. La capitalización se convierte a esa moneda
+        con el tipo de cambio del día.</li>
+    <li><strong>Antigüedad máxima</strong> del último cierre anual: 15 meses (10-K) y 17 meses (20-F, 40-F y BMV). Se agregan los últimos 12 meses con 10-Q cuando existen.</li>
+    <li><strong>Sin datos:</strong> si falta un dato crítico (ingresos, utilidad operativa, utilidad neta, capital, flujo operativo, inversiones, efectivo o deuda)
+        en alguno de los últimos tres años, la emisora queda «sin datos»; nunca se toma un faltante como cero.</li>
+    <li><strong>Acciones:</strong> las de la portada del último reporte a la SEC (o la suma de series en la BMV), comparadas contra Yahoo con ambas fechas.
+        Diferencia de 2% a 5%: advertencia. Más de 5% sin explicación (ADR o varias series): «sin datos».</li>
+    <li>Si una descarga falla o llega vacía, se usa la última copia válida y se avisa con su fecha.</li>
+</ul>
 
 <h5>Filtros</h5>
 <p>Cada filtro usa los umbrales de la página de Ajustes. Una acción «pasa todo» si cumple todos los filtros y es «casi» si falla uno o dos.
@@ -35,6 +53,10 @@ valuación exigente, sector cíclico o diferencia de moneda entre reporte y coti
     <thead><tr><th>Dato</th><th>Fuente</th></tr></thead>
     <tbody>{% for dato, fuente in fuentes %}<tr><td>{{ dato }}</td><td>{{ fuente }}</td></tr>{% endfor %}</tbody>
 </table>
-<p class="small text-muted">Definiciones: ROE = utilidad neta / capital contable. ROIC = utilidad operativa × (1 − tasa de impuesto) / (capital + deuda − efectivo).
-Flujo libre = flujo operativo − inversiones en activos. Deuda neta = deuda total − efectivo.</p>
+<p class="small text-muted">Definiciones: ROE = utilidad neta de la controladora / capital contable.
+ROIC = suma de hasta 5 años de utilidad operativa × (1 − tasa de impuesto) / suma del capital invertido promedio de esos años;
+capital invertido = capital + deuda financiera − efectivo excedente (el que pasa del 2% de los ingresos).
+Flujo libre = flujo operativo − inversiones en activos − compensación en acciones.
+Deuda = deuda financiera de corto y largo plazo con una sola definición por emisora; los arrendamientos se muestran aparte.
+Deuda neta = deuda − efectivo.</p>
 {% endblock %}

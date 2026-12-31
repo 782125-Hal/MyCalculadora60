@@ -2,6 +2,7 @@
 
 {% if r.avisos %}
     <div class="alert alert-warning small">
+        <strong>Avisos de las fuentes de datos</strong> (descargas que fallaron y copias anteriores usadas, con su fecha):
         {% for a in r.avisos %}<div>{{ a }}</div>{% endfor %}
     </div>
 {% endif %}
@@ -43,15 +44,17 @@
             <td>
                 <a href="{% url 'screener:accion' f.ticker %}"><strong>{{ f.ticker }}</strong></a>
                 <div class="small text-muted">{{ f.nombre|truncatechars:28 }}</div>
+                {% if f.calidad.confianza == 'baja' %}<span class="badge bg-warning text-dark">Confianza baja</span>{% endif %}
+                {% if f.calidad.requiere_confirmacion %}<span class="badge bg-info text-dark">Confirmar cifras</span>{% endif %}
             </td>
-            <td class="text-end">${{ f.precio|num:2 }}</td>
+            <td class="text-end">{{ f.precio|num:2 }} <span class="small text-muted">{{ f.moneda|default:"USD" }}</span></td>
             <td class="text-end">{{ f.caida_desde_maximo|num:1 }}%</td>
             <td class="text-end">{{ f.forward_pe|num:1 }}</td>
             <td class="text-end">{{ f.fcf_yield|num:1 }}%</td>
             <td class="text-end">{{ f.roe|num:1 }}%</td>
             <td class="text-end">{{ f.roic|num:1 }}%</td>
-            <td class="text-end">{% if f.valor_intrinseco %}${{ f.valor_intrinseco|num:2 }}{% else %}—{% endif %}</td>
-            <td class="text-end">{% if f.precio_entrada %}${{ f.precio_entrada|num:2 }}{% else %}—{% endif %}</td>
+            <td class="text-end">{% if f.valor_intrinseco %}{{ f.valor_intrinseco|num:2 }}{% else %}—{% endif %}</td>
+            <td class="text-end">{% if f.precio_entrada %}{{ f.precio_entrada|num:2 }}{% else %}—{% endif %}</td>
             <td class="text-end">{{ f.puntaje|num:1 }}</td>
             <td>
                 {% if f.pasa_todo %}<span class="badge bg-success">Pasa todo</span>
@@ -82,9 +85,9 @@
         <tr class="{% if f.en_entrada %}table-success{% endif %}">
             <td><a href="{% url 'screener:accion' f.ticker %}"><strong>{{ f.ticker }}</strong></a></td>
             {% if f.sin_datos %}
-                <td colspan="8" class="text-muted">Sin datos suficientes en esta corrida.</td>
+                <td colspan="8" class="text-muted">Sin datos suficientes en esta corrida{% if f.causas %}: {{ f.causas|join:"; " }}{% endif %}.</td>
             {% else %}
-                <td class="text-end">${{ f.precio|num:2 }}</td>
+                <td class="text-end">{{ f.precio|num:2 }} <span class="small text-muted">{{ f.moneda|default:"USD" }}</span></td>
                 <td class="text-end">{{ f.caida_desde_maximo|num:1 }}%</td>
                 <td class="text-end">{{ f.forward_pe|num:1 }}</td>
                 <td class="text-end">{{ f.fcf_yield|num:1 }}%</td>
@@ -111,8 +114,10 @@
     <p class="small"><strong>Casi (fallan uno o dos filtros):</strong> {{ r.casi|join:", " }}</p>
 {% endif %}
 
+{% include 'screener/_calidad.html' %}
+
 <details class="small text-muted mt-3">
-    <summary>Datos omitidos y fuentes ({{ corrida.omitidas }} acciones omitidas)</summary>
+    <summary>Fuentes de los estados financieros ({{ corrida.omitidas }} acciones sin datos)</summary>
     <p class="mt-2">Estados financieros por fuente:
         {% for fuente, n in r.fuentes_estados.items %}{{ fuente|default:"sin fuente" }}: {{ n }}{% if not forloop.last %}; {% endif %}{% endfor %}.
     </p>

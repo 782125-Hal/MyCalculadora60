@@ -1,0 +1,36 @@
+{% load screener_extras %}
+{% with c=r.calidad_datos.conteo %}
+{% if c %}
+<div class="card mt-4">
+    <div class="card-header">Calidad de los datos</div>
+    <div class="card-body small">
+        <p class="mb-2">
+            Completas: <strong>{{ c.completo|default:0 }}</strong> ·
+            con advertencia: <strong>{{ c.advertencia|default:0 }}</strong> ·
+            sin datos: <strong>{{ c.sin_datos|default:0 }}</strong> ·
+            excluidas por sector: <strong>{{ c.excluida_sector|default:0 }}</strong> ·
+            excluidas por tamaño o liquidez: <strong>{{ c.excluida_tamano|default:0 }}</strong> ·
+            duplicadas: <strong>{{ c.duplicada|default:0 }}</strong>
+        </p>
+        <p class="text-muted mb-2">Sólo se analizan las completas y las que tienen advertencia. Bancos, aseguradoras,
+            intermediarios financieros y REITs/FIBRAS se excluyen por ahora porque sus métricas son distintas.</p>
+        <details>
+            <summary>Detalle por emisora</summary>
+            <table class="table table-sm mt-2">
+                <thead><tr><th>Emisora</th><th>Estado</th><th>Motivo</th></tr></thead>
+                <tbody>
+                {% for t, q in r.calidad_datos.por_emisora.items %}
+                    {% if q.estado != 'completo' %}
+                    <tr>
+                        <td>{{ t }}</td><td>{{ q.estado }}</td>
+                        <td>{% for x in q.causas %}{{ x }}{% if not forloop.last %}; {% endif %}{% endfor %}{% for x in q.advertencias %}{{ x }}{% if not forloop.last %}; {% endif %}{% endfor %}</td>
+                    </tr>
+                    {% endif %}
+                {% endfor %}
+                </tbody>
+            </table>
+        </details>
+    </div>
+</div>
+{% endif %}
+{% endwith %}

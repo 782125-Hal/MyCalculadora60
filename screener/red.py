@@ -1,15 +1,12 @@
 """
-Descargas HTTP con caché en base de datos, límite de ritmo y reintentos.
+Descargas HTTP con límite de ritmo y reintentos. No guarda nada: la copia
+válida de cada fuente la administra `almacen.py`.
 """
 import logging
 import threading
 import time
-from datetime import timedelta
 
 import requests
-from django.utils import timezone
-
-from .models import CacheDatos
 
 logger = logging.getLogger("screener")
 
@@ -31,15 +28,8 @@ def _esperar_turno(dominio, intervalo):
         _ultimo_acceso[dominio] = time.monotonic()
 
 
-def obtener_json(url, *, cache_horas, user_agent=SEC_USER_AGENT, intervalo=0.15, intentos=3, timeout=30):
-    """
-    Devuelve el JSON de `url`. Usa la caché si tiene menos de `cache_horas`.
-    Si la descarga falla y hay una copia vieja, usa la copia vieja.
-    """
-    entrada = CacheDatos.objects.filter(clave=url).first()
-    if entrada and entrada.guardado >= timezone.now() - timedelta(hours=cache_horas):
-        return entrada.contenido
-
+def descargar_json(url, *, user_agent=SEC_USER_AGENT, intervalo=0.15, intentos=3, timeout=30):
+    """JSON de `url`; None si responde 404. Lanza RuntimeError si no se pudo descargar."""
     dominio = requests.utils.urlparse(url).netloc
     ultimo_error = None
     for intento in range(intentos):
@@ -49,35 +39,23 @@ def obtener_json(url, *, cache_horas, user_agent=SEC_USER_AGENT, intervalo=0.15,
             if respuesta.status_code == 404:
                 return None
             respuesta.raise_for_status()
-            datos = respuesta.json()
-            CacheDatos.objects.update_or_create(clave=url, defaults={"contenido": datos})
-            return datos
+            return respuesta.json()
         except (requests.RequestException, ValueError) as exc:
             ultimo_error = exc
             time.sleep(2 ** intento)
-    logger.warning("No se pudo descargar %s: %s", url, ultimo_error)
-    if entrada:
-        return entrada.contenido
     raise RuntimeError(f"No se pudo descargar {url}: {ultimo_error}")
 
 
-def obtener_texto(url, *, cache_horas, clave=None, intentos=3, timeout=30):
-    clave = clave or url
-    entrada = CacheDatos.objects.filter(clave=clave).first()
-    if entrada and entrada.guardado >= timezone.now() - timedelta(hours=cache_horas):
-        return entrada.contenido["texto"]
+def descargar_texto(url, *, intentos=3, timeout=30):
     ultimo_error = None
     for intento in range(intentos):
         try:
             respuesta = requests.get(url, headers={"User-Agent": NAVEGADOR_USER_AGENT}, timeout=timeout)
             respuesta.raise_for_status()
-            CacheDatos.objects.update_or_create(clave=clave, defaults={"contenido": {"texto": respuesta.text}})
             return respuesta.text
         except requests.RequestException as exc:
             ultimo_error = exc
             time.sleep(2 ** intento)
-    if entrada:
-        return entrada.contenido["texto"]
     raise RuntimeError(f"No se pudo descargar {url}: {ultimo_error}")
 
 

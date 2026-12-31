@@ -8,15 +8,15 @@ from django.urls import reverse
 from . import analisis, corrida
 from .calendario import es_dia_habil, feriados_nyse, toca_correr
 from .defaults import umbrales_por_defecto
-from .fundamentales import _serie_sec
+from .proveedores.sec import _serie_duracion
 from .models import AccionSeguimiento, ConfiguracionScreener, CorridaScreener
 
 
 def _anios(n=5, **cambios):
     base = {
         "ingresos": 1000, "utilidad_bruta": 550, "utilidad_operativa": 250, "utilidad_neta": 200,
-        "capital": 800, "deuda_total": 100, "efectivo": 150, "flujo_operativo": 260, "capex": 40,
-        "fcf": 300, "ebitda": 300, "recompras": 50, "dividendos": 0, "impuestos": 50,
+        "capital": 800, "deuda": 100, "efectivo": 150, "flujo_operativo": 360, "capex": 40, "sbc": 0,
+        "depreciacion": 50, "recompras": 50, "dividendos": 0, "impuestos": 50,
         "utilidad_antes_impuestos": 240,
     }
     base.update(cambios)
@@ -24,9 +24,13 @@ def _anios(n=5, **cambios):
     for i in range(n):
         a = dict(base)
         a["fecha"] = f"{2025 - i}-12-31"
-        a["fcf"] = base["fcf"] - i * 10
+        a["flujo_operativo"] = base["flujo_operativo"] - i * 10  # flujo libre creciente
         anios.append(a)
     return anios
+
+
+def _cap(precio=50, unidades=100, fx=1.0):
+    return {"capitalizacion_estados": precio * unidades * fx, "unidades": unidades, "fx": fx, "rango_estados": None}
 
 
 class CalendarioTests(TestCase):
@@ -55,7 +59,7 @@ class AnalisisTests(TestCase):
 
     def test_empresa_de_calidad_pasa_los_filtros(self):
         fund = {"fuente": "prueba", "anios": _anios()}
-        m = analisis.calcular_metricas(fund, precio=50, acciones=100)
+        m = analisis.calcular_metricas(fund, _cap())
         mercado = {"precio": 50, "caida_desde_maximo": 25, "forward_pe": 12, "sector": "Tech"}
         filtros = analisis.evaluar_filtros(m, mercado, self.u, {"Tech": {"forward_pe": 20, "p_fcf": 30}})
         fallas = [f["clave"] for f in filtros if not f["pasa"]]
@@ -67,13 +71,13 @@ class AnalisisTests(TestCase):
     def test_roe_bajo_un_solo_anio_no_pasa(self):
         anios = _anios()
         anios[3]["utilidad_neta"] = 50  # ROE 6%
-        m = analisis.calcular_metricas({"fuente": "p", "anios": anios}, 50, 100)
+        m = analisis.calcular_metricas({"fuente": "p", "anios": anios}, _cap())
         filtros = analisis.evaluar_filtros(m, {"sector": ""}, self.u, {})
         self.assertFalse(next(f for f in filtros if f["clave"] == "roe")["pasa"])
 
     def test_sin_flujo_positivo_no_hay_valuacion(self):
-        anios = _anios(fcf=-10, flujo_operativo=10)
-        m = analisis.calcular_metricas({"fuente": "p", "anios": anios}, 50, 100)
+        anios = _anios(flujo_operativo=10)
+        m = analisis.calcular_metricas({"fuente": "p", "anios": anios}, _cap())
         self.assertIsNone(analisis.valuar(m, self.u)["valor_intrinseco"])
         self.assertIn("negativo", analisis.riesgo_principal(m, {}))
 
@@ -85,39 +89,34 @@ class AnalisisTests(TestCase):
         self.assertFalse(analisis.alerta_voo(hist, self.u)["activa"])
 
     def test_serie_sec_toma_el_reporte_mas_reciente(self):
-        facts = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": [
-            {"start": "2024-01-01", "end": "2024-12-31", "val": 10, "form": "10-K", "fp": "FY", "filed": "2025-02-01"},
-            {"start": "2024-01-01", "end": "2024-12-31", "val": 12, "form": "10-K/A", "fp": "FY", "filed": "2025-06-01"},
-            {"start": "2024-10-01", "end": "2024-12-31", "val": 3, "form": "10-K", "fp": "FY", "filed": "2025-02-01"},
-        ]}}}}}
-        self.assertEqual(_serie_sec(facts, ["NetIncomeLoss"], False), {"2024-12-31": 12, "_unidad": "USD"})
-
-    def test_serie_sec_combina_etiquetas_de_distintos_anios(self):
-        facts = {"facts": {"us-gaap": {
-            "NetIncomeLoss": {"units": {"USD": [
-                {"start": "2014-01-01", "end": "2014-12-31", "val": 5, "form": "10-K", "fp": "FY", "filed": "2015-02-01"}]}},
-            "ProfitLoss": {"units": {"USD": [
-                {"start": "2024-01-01", "end": "2024-12-31", "val": 9, "form": "10-K", "fp": "FY", "filed": "2025-02-01"}]}},
-        }}}
-        serie = _serie_sec(facts, ["NetIncomeLoss", "ProfitLoss"], False)
-        self.assertEqual(serie["2024-12-31"], 9)
-        self.assertEqual(serie["2014-12-31"], 5)
+        hechos = {"NetIncomeLoss": {"USD": [
+            ["2024-01-01", "2024-12-31", 10, "10-K", "FY", "2025-02-01", "a1"],
+            ["2024-01-01", "2024-12-31", 12, "10-K/A", "FY", "2025-06-01", "a2"],
+            ["2024-10-01", "2024-12-31", 3, "10-K", "FY", "2025-02-01", "a1"],  # trimestre: no cuenta
+        ]}}
+        serie = _serie_duracion(hechos, "NetIncomeLoss", "USD", {"10-K", "10-K/A"})
+        self.assertEqual(list(serie), ["2024-12-31"])
+        self.assertEqual(serie["2024-12-31"][0], 12)
+        self.assertEqual(serie["2024-12-31"][1][6], "a2")  # número de acceso del dato
 
 
-def _falso_analisis(ticker, base, historial, u, mapa, con_historia):
-    fund = {"fuente": "prueba", "anios": _anios(), "acciones": 100}
-    m = analisis.calcular_metricas(fund, 50, 100)
+def _falso_analisis(ticker, base, historiales, u, contexto):
+    fund = {"fuente": "prueba", "anios": _anios(), "moneda": "USD"}
+    m = analisis.calcular_metricas(fund, _cap())
     datos = {**{"precio": 50, "fecha_precio": "2026-12-29", "maximo_52s": 70, "caida_desde_maximo": 28.6},
-             "forward_pe": 12, "sector": base.get("sector") or "Tech", "nombre": ticker, "moneda": "USD"}
-    return m, datos
+             "forward_pe": 12, "sector": base.get("sector") or "Tech", "nombre": ticker, "moneda": "USD",
+             "calidad": {"estado": "completo", "advertencias": []}, "capitalizacion": {"grupo": "menos de 2%"}}
+    return "completo", (m, datos)
 
 
+@mock.patch("screener.corrida.time.sleep", lambda s: None)
 class CorridaTests(TestCase):
     def _historiales(self, tickers):
-        return {t: {"fechas": ["2026-12-29"], "cierres": [50.0], "maximos": [70.0]} for t in tickers}
+        return {t: {"fechas": ["2026-12-29"], "cierres": [50.0], "maximos": [70.0], "volumenes": [1e6]} for t in tickers}
 
+    @mock.patch("screener.corrida.precios.multiplos_historicos", return_value={"pe": [], "pfcf": []})
     @mock.patch("screener.corrida.precios.cierres_mensuales", return_value={})
-    @mock.patch("screener.corrida.fundamentales.mapa_cik", return_value={})
+    @mock.patch("screener.corrida.cargar_mapa_cik", return_value={})
     @mock.patch("screener.corrida.cargar_universo")
     @mock.patch("screener.corrida.precios.descargar_historial")
     @mock.patch("screener.corrida._analizar_ticker", side_effect=_falso_analisis)
@@ -136,8 +135,9 @@ class CorridaTests(TestCase):
     @mock.patch("screener.corrida.analisis.evaluar_filtros",
                 side_effect=lambda m, datos, u, med: [{"clave": "x", "nombre": "x", "valor": 1, "detalle": "",
                                                        "pasa": datos["nombre"] in ("T3", "T7")}])
+    @mock.patch("screener.corrida.precios.multiplos_historicos", return_value={"pe": [], "pfcf": []})
     @mock.patch("screener.corrida.precios.cierres_mensuales", return_value={})
-    @mock.patch("screener.corrida.fundamentales.mapa_cik", return_value={})
+    @mock.patch("screener.corrida.cargar_mapa_cik", return_value={})
     @mock.patch("screener.corrida.cargar_universo")
     @mock.patch("screener.corrida.precios.descargar_historial")
     @mock.patch("screener.corrida._analizar_ticker", side_effect=_falso_analisis)

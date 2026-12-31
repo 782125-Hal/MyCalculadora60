@@ -8,6 +8,15 @@
 <p>VOO: ${{ r.voo.cierre|num:2 }}, {{ r.voo.caida|num:1 }}% abajo de su máximo de {{ r.voo.dias }} días. Sin alerta.</p>
 {% endif %}
 <p>{{ corrida.analizadas }} acciones analizadas; {{ corrida.pasan_todo }} pasan todos los filtros.</p>
+{% with c=r.calidad_datos.conteo %}{% if c %}
+<p style="font-size:12px">Datos: {{ c.completo|default:0 }} completas, {{ c.advertencia|default:0 }} con advertencia, {{ c.sin_datos|default:0 }} sin datos,
+{{ c.excluida_sector|default:0 }} excluidas por sector, {{ c.excluida_tamano|default:0 }} por tamaño o liquidez, {{ c.duplicada|default:0 }} duplicadas.</p>
+{% endif %}{% endwith %}
+{% if r.avisos %}
+<div style="background:#fff3cd;padding:8px;font-size:12px"><strong>Avisos de las fuentes de datos:</strong>
+{% for a in r.avisos|slice:":15" %}<div>{{ a }}</div>{% endfor %}
+{% if r.avisos|length > 15 %}<div>… y {{ r.avisos|length|add:"-15" }} más en la página.</div>{% endif %}</div>
+{% endif %}
 
 <h3>Ranking del día</h3>
 <table border="1" cellpadding="4" style="border-collapse:collapse;font-size:12px">
@@ -15,10 +24,10 @@
 {% for f in r.ranking %}
 <tr>
 <td>{{ forloop.counter }}</td><td><strong>{{ f.ticker }}</strong> {{ f.nombre|truncatechars:24 }}</td>
-<td>${{ f.precio|num:2 }}</td><td>{{ f.caida_desde_maximo|num:1 }}%</td><td>{{ f.forward_pe|num:1 }}</td><td>{{ f.fcf_yield|num:1 }}%</td>
+<td>{{ f.precio|num:2 }} {{ f.moneda|default:"USD" }}</td><td>{{ f.caida_desde_maximo|num:1 }}%</td><td>{{ f.forward_pe|num:1 }}</td><td>{{ f.fcf_yield|num:1 }}%</td>
 <td>{{ f.roe|num:1 }}%</td><td>{{ f.roic|num:1 }}%</td>
-<td>{% if f.valor_intrinseco %}${{ f.valor_intrinseco|num:2 }}{% else %}—{% endif %}</td>
-<td>{% if f.precio_entrada %}${{ f.precio_entrada|num:2 }}{% else %}—{% endif %}</td>
+<td>{% if f.valor_intrinseco %}{{ f.valor_intrinseco|num:2 }}{% else %}—{% endif %}</td>
+<td>{% if f.precio_entrada %}{{ f.precio_entrada|num:2 }}{% else %}—{% endif %}</td>
 <td>{{ f.puntaje|num:1 }}</td>
 <td>{% if f.pasa_todo %}Pasa todo{% elif f.casi %}Casi ({{ f.filtros_pasados }}/{{ f.filtros_totales }}){% else %}{{ f.filtros_pasados }}/{{ f.filtros_totales }}{% endif %}</td>
 </tr>
@@ -34,8 +43,8 @@
 {% for f in r.seguimiento %}
 <tr{% if f.en_entrada %} style="background:#d1e7dd"{% endif %}>
 <td><strong>{{ f.ticker }}</strong></td>
-{% if f.sin_datos %}<td colspan="8">Sin datos</td>{% else %}
-<td>${{ f.precio|num:2 }}</td><td>{{ f.caida_desde_maximo|num:1 }}%</td><td>{{ f.forward_pe|num:1 }}</td><td>{{ f.fcf_yield|num:1 }}%</td>
+{% if f.sin_datos %}<td colspan="8">Sin datos{% if f.causas %}: {{ f.causas|join:"; " }}{% endif %}</td>{% else %}
+<td>{{ f.precio|num:2 }} {{ f.moneda|default:"USD" }}</td><td>{{ f.caida_desde_maximo|num:1 }}%</td><td>{{ f.forward_pe|num:1 }}</td><td>{{ f.fcf_yield|num:1 }}%</td>
 <td>{{ f.roe|num:1 }}%</td><td>{% if f.entrada_max %}${{ f.entrada_max|num:2 }}{% else %}—{% endif %}</td><td>{{ f.puntaje|num:1 }}</td>
 <td>{% if f.en_entrada %}En precio de entrada{% endif %}</td>{% endif %}
 </tr>

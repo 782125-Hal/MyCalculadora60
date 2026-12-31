@@ -6,10 +6,11 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
 from .defaults import FUENTES_METRICAS, UMBRALES
-from .models import AccionSeguimiento, ConfiguracionScreener, CorridaScreener
+from .models import AccionSeguimiento, ConfiguracionScreener, CorridaScreener, EmisoraAdicional
 from .universo import normalizar_ticker
 
-TICKER_VALIDO = re.compile(r"^[A-Z][A-Z0-9\-]{0,9}$")
+# AAPL, BRK-B, CEMEXCPO.MX, PE&OLES.MX
+TICKER_VALIDO = re.compile(r"^[A-Z][A-Z0-9&\-]{0,14}(\.MX)?$")
 
 
 def _ultima_corrida_ok():
@@ -92,6 +93,7 @@ def ajustes(request):
         "campos": campos,
         "config": config,
         "seguimiento": AccionSeguimiento.objects.all(),
+        "adicionales": EmisoraAdicional.objects.all(),
         "fuentes": FUENTES_METRICAS,
     })
 
@@ -138,6 +140,33 @@ def quitar_seguimiento(request, pk):
     ticker = accion_.ticker
     accion_.delete()
     messages.success(request, f"{ticker} se quitó de la lista de seguimiento.")
+    return redirect("screener:ajustes")
+
+
+@login_required
+@require_POST
+def agregar_emisora(request):
+    ticker = normalizar_ticker(request.POST.get("ticker", ""))
+    mercado = request.POST.get("mercado")
+    if mercado == EmisoraAdicional.MERCADO_BMV and not ticker.endswith(".MX"):
+        ticker += ".MX"
+    if mercado not in dict(EmisoraAdicional.MERCADOS) or not TICKER_VALIDO.match(ticker):
+        messages.error(request, "Escribe un ticker válido y elige el mercado, por ejemplo GCC (BMV) o AAPL (EE. UU.).")
+        return redirect("screener:ajustes")
+    EmisoraAdicional.objects.update_or_create(ticker=ticker, defaults={
+        "mercado": mercado, "nota": request.POST.get("nota", "")[:200],
+    })
+    messages.success(request, f"{ticker} se agregó al universo. Entra en la siguiente corrida.")
+    return redirect("screener:ajustes")
+
+
+@login_required
+@require_POST
+def quitar_emisora(request, pk):
+    emisora = get_object_or_404(EmisoraAdicional, pk=pk)
+    ticker = emisora.ticker
+    emisora.delete()
+    messages.success(request, f"{ticker} se quitó del universo.")
     return redirect("screener:ajustes")
 
 

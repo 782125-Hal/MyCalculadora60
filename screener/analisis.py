@@ -21,56 +21,113 @@ def cagr(inicial, final, periodos):
     return ((final / inicial) ** (1 / periodos) - 1) * 100
 
 
-def calcular_metricas(fund, precio, acciones):
-    """Métricas a partir de los estados financieros anuales (más reciente primero)."""
+# Efectivo que se considera necesario para operar; el resto es excedente.
+EFECTIVO_OPERATIVO = 0.02  # 2% de los ingresos
+ANIOS_ROIC = 5
+
+
+def _tasa(anio):
+    if anio.get("impuestos") is not None and (anio.get("utilidad_antes_impuestos") or 0) > 0:
+        efectiva = anio["impuestos"] / anio["utilidad_antes_impuestos"]
+        if 0 <= efectiva <= 0.5:
+            return efectiva
+    return TASA_IMPUESTO_SUPUESTA
+
+
+def capital_invertido(anio):
+    """Capital contable + deuda financiera − efectivo excedente (el que pasa del 2% de los ingresos)."""
+    if anio.get("capital") is None or anio.get("deuda") is None or anio.get("efectivo") is None or not anio.get("ingresos"):
+        return None
+    excedente = max(0.0, anio["efectivo"] - EFECTIVO_OPERATIVO * anio["ingresos"])
+    return anio["capital"] + anio["deuda"] - excedente
+
+
+def roic_promedio(anios):
+    """
+    Suma de la utilidad operativa después de impuestos de hasta 5 años entre la
+    suma del capital invertido promedio (inicio y fin) de esos años. Promediar
+    evita que un solo año extraordinario domine. None si hay menos de 3 años.
+    """
+    nopat, capital = 0.0, 0.0
+    usados = 0
+    for i, anio in enumerate(anios[:ANIOS_ROIC]):
+        cierre = capital_invertido(anio)
+        if anio.get("utilidad_operativa") is None or cierre is None:
+            continue
+        apertura = capital_invertido(anios[i + 1]) if i + 1 < len(anios) else None
+        promedio = (cierre + apertura) / 2 if apertura is not None else cierre
+        nopat += anio["utilidad_operativa"] * (1 - _tasa(anio))
+        capital += promedio
+        usados += 1
+    if usados < 3 or capital <= 0:
+        return None
+    return nopat / capital * 100
+
+
+def flujo_libre(anio, sin_ajustar=False):
+    """
+    Flujo operativo − inversiones − compensación en acciones. Sin la compensación
+    el resultado es None, salvo que se pida explícitamente el flujo «sin ajustar».
+    """
+    if anio.get("flujo_operativo") is None or anio.get("capex") is None:
+        return None
+    if anio.get("sbc") is None:
+        return anio["flujo_operativo"] - anio["capex"] if sin_ajustar else None
+    return anio["flujo_operativo"] - anio["capex"] - anio["sbc"]
+
+
+def calcular_metricas(fund, cap):
+    """
+    Métricas a partir de los estados anuales (más reciente primero) y de la
+    capitalización calculada (`capitalizacion.calcular`). Montos en la moneda
+    de los estados; los valores por acción, en la moneda de cotización.
+    """
     anios = fund["anios"] if fund else []
     ultimo = anios[0] if anios else {}
-    m = {"fuente_estados": fund["fuente"] if fund else None, "anios_disponibles": len(anios)}
+    m = {"fuente_estados": fund["fuente"] if fund else None, "anios_disponibles": len(anios),
+         "moneda_estados": fund.get("moneda") if fund else None}
 
-    # ROE de cada uno de los últimos años
     roes = []
     for a in anios[:5]:
         roe = _div(a.get("utilidad_neta"), a.get("capital"))
-        roes.append(roe * 100 if roe is not None and a.get("capital", 0) > 0 else None)
+        roes.append(roe * 100 if roe is not None and a["capital"] > 0 else None)
     m["roe_anual"] = roes
     m["roe"] = roes[0] if roes else None
 
-    # ROIC = utilidad operativa × (1 − tasa de impuesto) / (capital + deuda − efectivo)
-    tasa = TASA_IMPUESTO_SUPUESTA
-    if ultimo.get("impuestos") is not None and (ultimo.get("utilidad_antes_impuestos") or 0) > 0:
-        efectiva = ultimo["impuestos"] / ultimo["utilidad_antes_impuestos"]
-        if 0 <= efectiva <= 0.5:
-            tasa = efectiva
-    capital_invertido = None
-    if ultimo.get("capital") is not None:
-        capital_invertido = ultimo["capital"] + (ultimo.get("deuda_total") or 0) - (ultimo.get("efectivo") or 0)
-    roic = _div(ultimo.get("utilidad_operativa") * (1 - tasa) if ultimo.get("utilidad_operativa") is not None else None,
-                capital_invertido if capital_invertido and capital_invertido > 0 else None)
-    m["roic"] = roic * 100 if roic is not None else None
+    m["roic"] = roic_promedio(anios)
 
-    deuda_neta = None
-    if ultimo.get("deuda_total") is not None or ultimo.get("efectivo") is not None:
-        deuda_neta = (ultimo.get("deuda_total") or 0) - (ultimo.get("efectivo") or 0)
-    m["deuda_neta"] = deuda_neta
-    m["deuda_neta_ebitda"] = _div(deuda_neta, ultimo.get("ebitda")) if (ultimo.get("ebitda") or 0) > 0 else None
-    if deuda_neta is not None and deuda_neta <= 0:
-        m["deuda_neta_ebitda"] = 0.0  # caja neta
-    de = _div(ultimo.get("deuda_total"), ultimo.get("capital"))
-    m["deuda_capital"] = de if de is not None and ultimo.get("capital", 0) > 0 else None
-    if ultimo.get("deuda_total") is None and ultimo.get("capital"):
-        m["deuda_capital"] = 0.0  # sin deuda reportada
+    deuda, efectivo = ultimo.get("deuda"), ultimo.get("efectivo")
+    m["deuda"] = deuda
+    m["arrendamientos"] = ultimo.get("arrendamientos")
+    m["deuda_neta"] = deuda - efectivo if deuda is not None and efectivo is not None else None
+    ebitda = None
+    if ultimo.get("utilidad_operativa") is not None and ultimo.get("depreciacion") is not None:
+        ebitda = ultimo["utilidad_operativa"] + ultimo["depreciacion"]
+    m["ebitda"] = ebitda
+    m["deuda_neta_ebitda"] = None
+    if m["deuda_neta"] is not None and ebitda and ebitda > 0:
+        m["deuda_neta_ebitda"] = max(0.0, m["deuda_neta"] / ebitda)  # caja neta = 0
+    m["deuda_capital"] = deuda / ultimo["capital"] if deuda is not None and (ultimo.get("capital") or 0) > 0 else None
+    m["cobertura_intereses"] = _div(ultimo.get("utilidad_operativa"), ultimo.get("gasto_intereses"))
 
-    fcfs = [a.get("fcf") for a in anios[:5]]
+    # Si la serie reporta compensación en acciones, los años sin ella quedan fuera
+    # (no se toma como cero). Si no la reporta en ningún año, toda la serie va
+    # «sin ajustar» y se marca.
+    reporta_sbc = any(a.get("sbc") is not None for a in anios[:5])
+    fcfs = [flujo_libre(a, sin_ajustar=not reporta_sbc) for a in anios[:5]]
     m["fcf_anual"] = fcfs
     m["fcf"] = fcfs[0] if fcfs else None
+    m["fcf_ajustado"] = reporta_sbc
+    m["fcf_estado"] = None if reporta_sbc else "sin ajustar: no reporta compensación en acciones"
+    m["anios_sin_sbc"] = [a["fecha"] for a in anios[:5] if a.get("sbc") is None] if reporta_sbc else []
     validos = [f for f in fcfs if f is not None]
     m["fcf_crecimiento"] = cagr(validos[-1], validos[0], len(validos) - 1) if len(validos) >= 3 else None
-    m["fcf_todos_positivos"] = bool(validos) and len(validos) == len([f for f in fcfs if f is not None]) and all(f > 0 for f in validos)
+    # Un año sin dato no cuenta como positivo.
+    m["fcf_todos_positivos"] = len(fcfs) >= 3 and all(f is not None and f > 0 for f in fcfs)
 
-    margenes_op = [(_div(a.get("utilidad_operativa"), a.get("ingresos")) or 0) * 100
-                   if a.get("utilidad_operativa") is not None and a.get("ingresos") else None for a in anios[:5]]
-    m["margen_operativo_anual"] = margenes_op
-    m["margen_operativo"] = margenes_op[0] if margenes_op else None
+    margenes_op = [_div(a.get("utilidad_operativa"), a.get("ingresos")) for a in anios[:5]]
+    m["margen_operativo_anual"] = [x * 100 if x is not None else None for x in margenes_op]
+    m["margen_operativo"] = m["margen_operativo_anual"][0] if margenes_op else None
 
     margenes_brutos = [(_div(a.get("utilidad_bruta"), a.get("ingresos"))) * 100
                        for a in anios[:5] if a.get("utilidad_bruta") is not None and a.get("ingresos")]
@@ -80,16 +137,22 @@ def calcular_metricas(fund, precio, acciones):
     retornos = [a for a in anios[:5] if (a.get("recompras") or 0) > 0 or (a.get("dividendos") or 0) > 0]
     m["anios_con_retorno"] = len(retornos) if anios else None
 
-    capitalizacion = precio * acciones if precio and acciones else None
+    capitalizacion = (cap or {}).get("capitalizacion_estados")
     m["capitalizacion"] = capitalizacion
+    m["rango_capitalizacion"] = (cap or {}).get("rango_estados")
     fy = _div(m["fcf"], capitalizacion)
     m["fcf_yield"] = fy * 100 if fy is not None else None
     m["p_fcf"] = _div(capitalizacion, m["fcf"]) if (m["fcf"] or 0) > 0 else None
-    positivos = [f for f in fcfs if f is not None and f > 0]
     m["fcf_normalizado"] = statistics.median(validos) if len(validos) >= 3 else None
-    m["fcf_normalizado_por_accion"] = _div(m["fcf_normalizado"], acciones)
-    m["fcf_yield_normalizado"] = (_div(m["fcf_normalizado"], capitalizacion) or 0) * 100 if m["fcf_normalizado"] and capitalizacion else None
-    m["acciones_con_fcf_positivo"] = len(positivos)
+    m["fcf_yield_normalizado"] = _div(m["fcf_normalizado"], capitalizacion) * 100 \
+        if m["fcf_normalizado"] is not None and capitalizacion else None
+    # Por acción cotizada y en la moneda de cotización: ÷ unidades ÷ tipo de cambio.
+    unidades, fx = (cap or {}).get("unidades"), (cap or {}).get("fx")
+    por_unidad = (lambda v: v / unidades / fx) if unidades and fx else (lambda v: None)
+    m["fcf_normalizado_por_accion"] = por_unidad(m["fcf_normalizado"]) if m["fcf_normalizado"] is not None else None
+    m["deuda_neta_por_accion"] = por_unidad(m["deuda_neta"]) if m["deuda_neta"] is not None else None
+    m["acciones_con_fcf_positivo"] = sum(1 for f in fcfs if f is not None and f > 0)
+    m["ttm"] = {k: v for k, v in (fund.get("ttm") or {}).items() if k != "_origen"} if fund else None
     return m
 
 
@@ -117,12 +180,9 @@ def valuar(m, u):
         valor += flujo / (1 + r) ** anio
     terminal = flujo * (1 + gt) / (r - gt)
     valor += terminal / (1 + r) ** 10
-    deuda_neta_accion = None
-    if m.get("deuda_neta") is not None and m.get("fcf_normalizado"):
-        # acciones implícitas = flujo normalizado / flujo por acción
-        n_acciones = m["fcf_normalizado"] / fcf_accion
-        deuda_neta_accion = m["deuda_neta"] / n_acciones
-    valor_dcf = valor - (deuda_neta_accion or 0)
+    if m.get("deuda_neta_por_accion") is None:
+        return {"valor_dcf": None, "valor_multiplo": None, "valor_intrinseco": None, "precio_entrada": None}
+    valor_dcf = valor - m["deuda_neta_por_accion"]
     valor_multiplo = fcf_accion * u["multiplo_fcf_normalizado"]
     candidatos = [v for v in (valor_dcf, valor_multiplo) if v and v > 0]
     intrinseco = statistics.mean(candidatos) if candidatos else None

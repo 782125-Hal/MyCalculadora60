@@ -1,324 +1,196 @@
 """
-Estados financieros anuales.
+Estados financieros de cada emisora, de una sola fuente.
 
-Fuente principal: SEC EDGAR companyfacts (10-K y 20-F). Respaldo: Yahoo
-Finance, para empresas sin datos suficientes en la SEC (extranjeras que
-reportan distinto, o conceptos XBRL poco comunes).
-Cada serie queda marcada con su fuente para mostrarla en pantalla.
+Orden: SEC EDGAR si está completa y al día; si no, Yahoo Finance completo y
+al día, con confianza baja y la razón a la vista. Nunca se mezclan fuentes en
+una serie: si la SEC falla en un año, toda la serie sale de Yahoo.
+
+Única excepción, documentada: cuando la SEC no reporta ninguna etiqueta de
+deuda, Yahoo sólo puede confirmar que la deuda es cero (su deuda total es
+sólo arrendamientos). Si no lo confirma, la deuda queda «sin datos».
+
+Resultado de `obtener_estados`: (estados | None, calidad) con
+calidad = {"estado": "completo" | "advertencia" | "sin_datos",
+           "causas": [...], "advertencias": [...], "confianza": "alta" | "baja",
+           "requiere_confirmacion": bool}
 """
 import logging
-import math
+from datetime import date
 
-from .red import con_reintentos, obtener_json
+import yfinance as yf
+
+from . import almacen
+from .proveedores import sec, yahoo
+from .red import con_reintentos
 
 logger = logging.getLogger("screener")
 
-URL_CIK = "https://www.sec.gov/files/company_tickers.json"
-URL_FACTS = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+# Sin estos datos en los últimos tres años, la emisora queda «sin datos».
+CRITICOS = ("ingresos", "utilidad_operativa", "utilidad_neta", "capital", "flujo_operativo", "capex",
+            "efectivo", "deuda")
+ANIOS_MINIMOS = 3
+# Antigüedad máxima del último cierre anual, en meses.
+MESES_MAXIMOS = {"10-K": 15, "20-F": 17, "40-F": 17}
+MESES_MAXIMOS_EXTRANJERA = 17
 
-FORMAS_ANUALES = {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"}
-
-# concepto interno -> etiquetas XBRL en orden de preferencia
-CONCEPTOS = {
-    "ingresos": ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
-                 "RevenueFromContractWithCustomerIncludingAssessedTax", "RevenuesNetOfInterestExpense",
-                 "Revenue"],
-    "utilidad_bruta": ["GrossProfit"],
-    "costo_ventas": ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfSales"],
-    "utilidad_operativa": ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"],
-    "utilidad_neta": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic",
-                      "ProfitLossAttributableToOwnersOfParent"],
-    "impuestos": ["IncomeTaxExpenseBenefit", "IncomeTaxExpenseContinuingOperations"],
-    "utilidad_antes_impuestos": ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-                                 "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
-                                 "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic",
-                                 "ProfitLossBeforeTax"],
-    "flujo_operativo": ["NetCashProvidedByUsedInOperatingActivities",
-                        "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-                        "CashFlowsFromUsedInOperatingActivities"],
-    "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
-              "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
-              "PaymentsForCapitalImprovements", "PaymentsToAcquireOtherPropertyPlantAndEquipment"],
-    "depreciacion": ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet",
-                     "DepreciationAndAmortization", "DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
-                     "Depreciation"],
-    "recompras": ["PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"],
-    "dividendos": ["PaymentsOfDividendsCommonStock", "PaymentsOfDividends", "DividendsPaidClassifiedAsFinancingActivities",
-                   "PaymentsOfOrdinaryDividends", "DividendsCommonStockCash"],
-    # Saldos (instantáneos)
-    "capital": ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-                "EquityAttributableToOwnersOfParent", "Equity"],
-    "efectivo": ["CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents",
-                 "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
-                 "CashEquivalentsAtCarryingValue",
-                 "CashAndCashEquivalentsIfDifferentFromStatementOfFinancialPosition"],
-    "deuda_total": ["LongTermDebt", "DebtAndCapitalLeaseObligations", "LongTermDebtAndCapitalLeaseObligations",
-                    "Borrowings"],
-    "deuda_largo": ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations",
-                    "LongTermBorrowings", "NoncurrentBorrowings"],
-    "deuda_corto": ["LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings", "LongTermDebtAndCapitalLeaseObligationsCurrent",
-                    "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "ShorttermBorrowings"],
-}
-SALDOS = {"capital", "efectivo", "deuda_total", "deuda_largo", "deuda_corto"}
-
-# Fila de Yahoo -> concepto interno
-YAHOO_FLUJO = {
-    "flujo_operativo": ["Operating Cash Flow"],
-    "capex": ["Capital Expenditure"],
-    "recompras": ["Repurchase Of Capital Stock"],
-    "dividendos": ["Cash Dividends Paid", "Common Stock Dividend Paid"],
-    "depreciacion": ["Depreciation And Amortization", "Depreciation Amortization Depletion"],
-}
-YAHOO_RESULTADOS = {
-    "ingresos": ["Total Revenue", "Operating Revenue"],
-    "utilidad_bruta": ["Gross Profit"],
-    "utilidad_operativa": ["Operating Income", "Total Operating Income As Reported"],
-    "utilidad_neta": ["Net Income", "Net Income Common Stockholders"],
-    "impuestos": ["Tax Provision"],
-    "utilidad_antes_impuestos": ["Pretax Income"],
-    "ebitda": ["EBITDA", "Normalized EBITDA"],
-}
-YAHOO_BALANCE = {
-    "capital": ["Stockholders Equity", "Common Stock Equity"],
-    "efectivo": ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
-    "deuda_total": ["Total Debt"],
-    "acciones": ["Ordinary Shares Number", "Share Issued"],
-}
+HORAS_SEC = 24 * 6
+HORAS_YAHOO_ESTADOS = 24 * 6
+HORAS_YAHOO_INFO = 20
 
 
-def _numero(valor):
-    try:
-        valor = float(valor)
-    except (TypeError, ValueError):
-        return None
-    return None if math.isnan(valor) else valor
+def _meses(desde, hasta):
+    d, h = date.fromisoformat(desde), hasta
+    return (h.year - d.year) * 12 + (h.month - d.month) - (1 if h.day < d.day else 0)
 
 
-def mapa_cik():
-    datos = obtener_json(URL_CIK, cache_horas=24 * 7)
-    mapa = {}
-    for fila in (datos or {}).values():
-        mapa[fila["ticker"].upper().replace(".", "-")] = int(fila["cik_str"])
-    # Clases de acciones que comparten empresa
-    for alias, base in {"GOOG": "GOOGL", "FOXA": "FOX", "NWSA": "NWS", "UA": "UAA"}.items():
-        if base in mapa:
-            mapa.setdefault(alias, mapa[base])
-    return mapa
-
-
-def _serie_etiqueta(concepto, saldo, unidad):
-    serie = {}
-    for hecho in concepto.get("units", {}).get(unidad, []):
-        if hecho.get("form") not in FORMAS_ANUALES or hecho.get("fp") != "FY":
+def revisar(estados, hoy, limite_meses):
+    """Lista de problemas que impiden usar estos estados (vacía si sirven)."""
+    if not estados:
+        return ["sin estados financieros anuales"]
+    problemas = []
+    anios = estados["anios"]
+    if len(anios) < ANIOS_MINIMOS:
+        problemas.append(f"sólo {len(anios)} años de historia (mínimo {ANIOS_MINIMOS})")
+    meses = _meses(anios[0]["fecha"], hoy)
+    if meses > limite_meses:
+        problemas.append(f"datos viejos: último cierre anual {anios[0]['fecha']} ({meses} meses; máximo {limite_meses})")
+    faltan = sorted({c for a in anios[:ANIOS_MINIMOS] for c in CRITICOS if a.get(c) is None})
+    if faltan:
+        problemas.append("faltan datos críticos: " + ", ".join(faltan))
+    for a in anios[:ANIOS_MINIMOS]:
+        ingresos = a.get("ingresos")
+        if ingresos is not None and ingresos <= 0:
+            problemas.append(f"ingresos no positivos en {a['fecha']}")
             continue
-        if not saldo:
-            inicio, fin = hecho.get("start"), hecho.get("end")
-            if not inicio or not fin:
-                continue
-            dias = (_fecha(fin) - _fecha(inicio)).days
-            if not 330 <= dias <= 400:
-                continue
-        fin = hecho["end"]
-        # El mismo cierre aparece en varios reportes; vale el más reciente.
-        if fin not in serie or hecho.get("filed", "") >= serie[fin][1]:
-            serie[fin] = (hecho["val"], hecho.get("filed", ""))
-    return serie
+        for campo in ("utilidad_neta", "utilidad_operativa", "flujo_operativo"):
+            if ingresos and a.get(campo) is not None and abs(a[campo]) > 3 * ingresos:
+                problemas.append(f"{campo} fuera de rango en {a['fecha']} (más de 3 veces los ingresos)")
+    return problemas
 
 
-def _serie_sec(facts, etiquetas, saldo):
-    """
-    {fecha_fin: valor} del concepto. Las empresas cambian de etiqueta con los
-    años (BKNG dejó de usar NetIncomeLoss), así que se combinan todas las
-    etiquetas: para cada fecha vale la primera etiqueta de la lista que tenga dato.
-    """
-    espacios = facts.get("facts", {})
-    por_etiqueta = []
-    for etiqueta in etiquetas:
-        for espacio in ("us-gaap", "ifrs-full"):
-            concepto = espacios.get(espacio, {}).get(etiqueta)
-            if not concepto:
-                continue
-            unidades = concepto.get("units", {})
-            # Dólares si existen (TSM también publica en dólares); si no, la moneda local.
-            unidad = "USD" if "USD" in unidades else next((u for u in unidades if "/" not in u), None)
-            if unidad is None:
-                continue
-            serie = _serie_etiqueta(concepto, saldo, unidad)
-            if serie:
-                por_etiqueta.append((unidad, serie))
-    if not por_etiqueta:
-        return {}
-    # Una sola moneda por serie: la de la etiqueta con el dato más reciente.
-    unidad_elegida = max(por_etiqueta, key=lambda p: max(p[1]))[0]
-    combinada = {}
-    for unidad, serie in por_etiqueta:
-        if unidad != unidad_elegida:
-            continue
-        for fin, (valor, _) in serie.items():
-            combinada.setdefault(fin, valor)
-    combinada["_unidad"] = unidad_elegida
-    return combinada
+def advertencias_de(estados):
+    adv = []
+    ultimo = estados["anios"][0]
+    sin_sbc = [a["fecha"] for a in estados["anios"][:5] if a.get("sbc") is None]
+    if len(sin_sbc) == len(estados["anios"][:5]):
+        adv.append("Sin compensación en acciones reportada: flujo libre «sin ajustar».")
+    elif sin_sbc:
+        adv.append("Sin compensación en acciones en " + ", ".join(sin_sbc) + ": esos años quedan fuera del flujo libre.")
+    if ultimo.get("utilidad_bruta") is None:
+        adv.append("Sin utilidad bruta reportada.")
+    if ultimo.get("arrendamientos") is None:
+        adv.append("Sin arrendamientos reportados.")
+    adv += estados.get("notas", [])
+    return adv
 
 
-def _fecha(texto):
-    from datetime import date
-    return date.fromisoformat(texto)
-
-
-def fundamentales_sec(ticker, mapa):
-    cik = mapa.get(ticker)
-    if not cik:
-        return None
-    facts = obtener_json(URL_FACTS.format(cik=cik), cache_horas=24 * 6)
-    if not facts:
-        return None
-    series = {c: _serie_sec(facts, etiquetas, c in SALDOS) for c, etiquetas in CONCEPTOS.items()}
-    unidades = {s.get("_unidad") for s in series.values() if s}
-    fechas_flujo = sorted((f for f in series["flujo_operativo"] if f != "_unidad"), reverse=True)
-    fechas_utilidad = sorted((f for f in series["utilidad_neta"] if f != "_unidad"), reverse=True)
-    fechas = (fechas_flujo or fechas_utilidad)[:6]
-    if not fechas:
-        return None
-    anios = []
-    for fin in fechas:
-        anio = {c: series[c].get(fin) for c in CONCEPTOS}
-        anio["fecha"] = fin
-        anios.append(_completar(anio))
-    acciones = _acciones_sec(facts)
-    moneda = "USD" if unidades == {"USD"} else next((u for u in unidades if u != "USD"), "USD")
-    return {"fuente": "SEC EDGAR", "anios": anios, "acciones": acciones, "moneda": moneda}
-
-
-def _acciones_sec(facts):
-    dei = facts.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding")
-    if not dei:
-        return None
-    filas = dei.get("units", {}).get("shares", [])
-    if not filas:
-        return None
-    ultimo = max(f["end"] for f in filas)
-    # Varias clases de acciones se reportan por separado en la misma fecha.
-    return sum(f["val"] for f in filas if f["end"] == ultimo) or None
-
-
-def _completar(anio):
-    if anio.get("utilidad_bruta") is None and anio.get("ingresos") is not None and anio.get("costo_ventas") is not None:
-        anio["utilidad_bruta"] = anio["ingresos"] - anio["costo_ventas"]
-    if anio.get("deuda_total") is None:
-        partes = [anio.get("deuda_largo"), anio.get("deuda_corto")]
-        if any(p is not None for p in partes):
-            anio["deuda_total"] = sum(p or 0 for p in partes)
-    if anio.get("fcf") is None and anio.get("flujo_operativo") is not None and anio.get("capex") is not None:
-        anio["fcf"] = anio["flujo_operativo"] - abs(anio["capex"])
-    if anio.get("ebitda") is None and anio.get("utilidad_operativa") is not None and anio.get("depreciacion") is not None:
-        anio["ebitda"] = anio["utilidad_operativa"] + abs(anio["depreciacion"])
-    for campo in ("recompras", "dividendos", "capex"):
-        if anio.get(campo) is not None:
-            anio[campo] = abs(anio[campo])
-    return anio
-
-
-def _fila(df, nombres):
-    if df is None or df.empty:
-        return {}
-    for nombre in nombres:
-        if nombre in df.index:
-            return {col.date().isoformat(): _numero(v) for col, v in df.loc[nombre].items()}
-    return {}
-
-
-def fundamentales_yahoo(ticker_yf):
-    flujo, resultados, balance = ticker_yf.cashflow, ticker_yf.income_stmt, ticker_yf.balance_sheet
-    series = {}
-    for concepto, nombres in YAHOO_FLUJO.items():
-        series[concepto] = _fila(flujo, nombres)
-    for concepto, nombres in YAHOO_RESULTADOS.items():
-        series[concepto] = _fila(resultados, nombres)
-    for concepto, nombres in YAHOO_BALANCE.items():
-        series[concepto] = _fila(balance, nombres)
-    fcf_directo = _fila(flujo, ["Free Cash Flow"])
-    fechas = sorted(set(series["flujo_operativo"]) | set(series["utilidad_neta"]), reverse=True)[:6]
-    if not fechas:
-        return None
-    anios = []
-    for fin in fechas:
-        anio = {c: s.get(fin) for c, s in series.items()}
-        anio["fecha"] = fin
-        anio["fcf"] = fcf_directo.get(fin)
-        anios.append(_completar(anio))
-    acciones = next((a["acciones"] for a in anios if a.get("acciones")), None)
-    # Los estados vienen en financialCurrency (TSM reporta en TWD aunque cotice en USD).
-    try:
-        moneda = (ticker_yf.info or {}).get("financialCurrency")
-    except Exception:  # noqa: BLE001
-        moneda = None
-    return {"fuente": "Yahoo Finance", "anios": anios, "acciones": acciones, "moneda": moneda or "USD"}
-
-
-def _suficiente(fund):
-    if not fund or len(fund["anios"]) < 3:
+def _confirmar_sin_deuda(estados, estados_yahoo):
+    """Pone deuda 0 en los años sin etiquetas de deuda si Yahoo confirma que es cero. ¿Cambió algo?"""
+    if not estados_yahoo:
         return False
-    recientes = fund["anios"][:3]
-    return all(a.get("fcf") is not None and a.get("utilidad_neta") is not None for a in recientes)
-
-
-def obtener_fundamentales(ticker, ticker_yf, mapa):
-    """SEC primero; si faltan datos clave, Yahoo. Devuelve None si no hay nada."""
-    sec = None
-    try:
-        sec = fundamentales_sec(ticker, mapa)
-    except Exception as exc:  # noqa: BLE001
-        logger.info("SEC sin datos para %s: %s", ticker, exc)
-    faltantes = _campos_faltantes(sec)
-    if _suficiente(sec) and not faltantes:
-        return sec
-    try:
-        yahoo = con_reintentos(lambda: fundamentales_yahoo(ticker_yf), intentos=2)
-    except Exception as exc:  # noqa: BLE001
-        logger.info("Yahoo sin estados financieros para %s: %s", ticker, exc)
-        yahoo = None
-    if not yahoo:
-        return sec
-    if sec and sec.get("moneda", "USD") != yahoo.get("moneda", "USD"):
-        # No se mezclan cifras de monedas distintas.
-        return sec if _suficiente(sec) else yahoo
-    if not _suficiente(sec) and (not sec or len(yahoo["anios"]) >= len(sec["anios"])):
-        # Completa huecos de Yahoo con lo que sí tenga la SEC.
-        if sec:
-            _rellenar(yahoo, sec)
-            yahoo["acciones"] = yahoo.get("acciones") or sec.get("acciones")
-            yahoo["fuente"] = "Yahoo Finance + SEC EDGAR"
-        return yahoo
-    # La SEC alcanza, pero le faltan conceptos (ZTS no reporta utilidad operativa):
-    # se rellenan sólo esos huecos con Yahoo.
-    if _rellenar(sec, yahoo):
-        sec["fuente"] = "SEC EDGAR + Yahoo Finance"
-    return sec
-
-
-CAMPOS_CLAVE = ("utilidad_operativa", "utilidad_bruta", "ebitda", "efectivo", "deuda_total", "fcf", "ingresos")
-
-
-def _campos_faltantes(fund):
-    if not fund:
-        return list(CAMPOS_CLAVE)
-    return [c for c in CAMPOS_CLAVE if any(a.get(c) is None for a in fund["anios"][:3])]
-
-
-def _rellenar(destino, origen):
-    """Copia a `destino` los valores vacíos que `origen` tenga en la misma fecha. ¿Cambió algo?"""
-    por_fecha = {a["fecha"]: a for a in origen["anios"]}
+    # Yahoo fecha el cierre a fin de mes (DLB cierra el último viernes de septiembre).
+    ceros = [date.fromisoformat(a["fecha"]) for a in estados_yahoo["anios"] if a.get("deuda") == 0]
     cambio = False
-    for anio in destino["anios"]:
-        respaldo = por_fecha.get(anio["fecha"], {})
-        for campo, valor in respaldo.items():
-            if campo != "fecha" and anio.get(campo) is None and valor is not None:
-                anio[campo] = valor
-                cambio = True
-        _completar(anio)
+    for anio in estados["anios"]:
+        fin = date.fromisoformat(anio["fecha"])
+        if anio.get("deuda") is None and any(abs((fin - c).days) <= 10 for c in ceros):
+            anio["deuda"] = 0.0
+            anio["_origen"]["deuda"] = ["sin etiquetas de deuda en la SEC; Yahoo confirma cero", None, None,
+                                         anio["fecha"], "Yahoo", None, None]
+            cambio = True
+    if cambio:
+        estados["definiciones"]["deuda"] = "Sin deuda financiera (la SEC no reporta deuda; Yahoo lo confirma)"
     return cambio
 
 
-# ADR cuya acción ordinaria equivale a varias ADR: acciones ordinarias por cada ADR.
-# Sin este ajuste, el valor por acción sale multiplicado por esa proporción.
-ACCIONES_POR_ADR = {"TSM": 5}
+class Fuentes:
+    """Descarga perezosa y con caché de las fuentes de una emisora. Junta los avisos."""
+
+    def __init__(self, ticker, cik, avisos):
+        self.ticker, self.cik, self.avisos = ticker, cik, avisos
+        self._yf = None
+        self._cache = {}
+
+    def _ticker_yf(self):
+        if self._yf is None:
+            self._yf = yf.Ticker(self.ticker)
+        return self._yf
+
+    def _obtener(self, fuente, clave, descargar, validar, horas, version):
+        if fuente not in self._cache:
+            contenido, aviso = almacen.obtener(fuente, clave, descargar=descargar, validar=validar,
+                                               max_horas=horas, version=version)
+            if aviso:
+                self.avisos.append(aviso)
+            consultado = almacen.fecha_consulta(fuente, clave)
+            self._cache[fuente] = (contenido, consultado)
+        return self._cache[fuente]
+
+    def sec(self):
+        if not self.cik:
+            return None, None
+        return self._obtener("sec", str(self.cik), lambda: sec.descargar(self.cik), sec.validar, HORAS_SEC, sec.VERSION)
+
+    def info(self):
+        return self._obtener("yahoo_info", self.ticker,
+                             lambda: con_reintentos(lambda: yahoo.descargar_info(self._ticker_yf()), intentos=2),
+                             yahoo.validar_info, HORAS_YAHOO_INFO, yahoo.VERSION_INFO)[0]
+
+    def envios(self):
+        if not self.cik:
+            return None
+        return self._obtener("sec_envios", str(self.cik), lambda: sec.descargar_envios(self.cik), sec.validar_envios,
+                             HORAS_YAHOO_INFO, sec.VERSION_ENVIOS)[0]
+
+    def yahoo(self):
+        def descargar():
+            info = self.info() or {}
+            # Sin moneda de los estados no se descarga: no se supone la de cotización.
+            moneda = info.get("financialCurrency")
+            if not moneda:
+                raise RuntimeError("Yahoo no indica la moneda de los estados financieros")
+            return con_reintentos(lambda: yahoo.descargar_estados(self._ticker_yf(), moneda), intentos=2)
+        return self._obtener("yahoo_estados", self.ticker, descargar, yahoo.validar_estados,
+                             HORAS_YAHOO_ESTADOS, yahoo.VERSION)  # noqa: E501
+
+
+def obtener_estados(fuentes, hoy=None):
+    hoy = hoy or date.today()
+    recorte_sec, _ = fuentes.sec()
+    est_sec = sec.estados(recorte_sec) if recorte_sec else None
+    forma = est_sec["forma"] if est_sec else None
+    if not forma and recorte_sec:
+        ultimo = sec.ultimo_anual(recorte_sec.get("hechos") or {}, con_cifras=False)
+        forma = ultimo[2].split("/")[0] if ultimo else None
+    if not forma:
+        forma = "20-F" if fuentes.ticker.endswith(".MX") else "10-K"
+    limite = MESES_MAXIMOS.get(forma, MESES_MAXIMOS_EXTRANJERA)
+
+    est_yahoo = None
+    if est_sec and any(a.get("deuda") is None for a in est_sec["anios"][:ANIOS_MINIMOS]) \
+            and est_sec["definiciones"]["deuda"] is None:
+        recorte_y, consultado_y = fuentes.yahoo()
+        est_yahoo = yahoo.estados(recorte_y, consultado_y) if recorte_y else None
+        _confirmar_sin_deuda(est_sec, est_yahoo)
+
+    problemas_sec = revisar(est_sec, hoy, limite) if fuentes.cik else ["sin registro en la SEC"]
+    if est_sec and not problemas_sec:
+        adv = advertencias_de(est_sec)
+        return est_sec, {"estado": "advertencia" if adv else "completo", "causas": [], "advertencias": adv,
+                         "confianza": "alta", "requiere_confirmacion": False}
+
+    if est_yahoo is None:
+        recorte_y, consultado_y = fuentes.yahoo()
+        est_yahoo = yahoo.estados(recorte_y, consultado_y) if recorte_y else None
+    problemas_yahoo = revisar(est_yahoo, hoy, limite)
+    if est_yahoo and not problemas_yahoo:
+        motivo = "; ".join(problemas_sec)
+        adv = [f"Se usó Yahoo Finance (confianza baja). SEC: {motivo}."] + advertencias_de(est_yahoo)
+        if est_sec:
+            adv += [n for n in est_sec.get("notas", []) if "sin cifras" in n]
+        return est_yahoo, {"estado": "advertencia", "causas": [], "advertencias": adv, "confianza": "baja",
+                           "requiere_confirmacion": fuentes.ticker.endswith(".MX")}
+
+    causas = [f"SEC: {p}" for p in problemas_sec] + [f"Yahoo: {p}" for p in problemas_yahoo]
+    return None, {"estado": "sin_datos", "causas": causas, "advertencias": [], "confianza": None,
+                  "requiere_confirmacion": False}

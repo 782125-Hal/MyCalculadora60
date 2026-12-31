@@ -24,8 +24,8 @@ def _limpio(valor):
 
 def descargar_historial(tickers, periodo="1y"):
     """
-    {ticker: {"fechas": [...], "cierres": [...], "maximos": [...]}} con velas
-    diarias. Descarga por lotes y reintenta; un ticker sin datos no aparece.
+    {ticker: {"fechas": [...], "cierres": [...], "maximos": [...], "volumenes": [...]}}
+    con velas diarias. Descarga por lotes y reintenta; un ticker sin datos no aparece.
     """
     resultado = {}
     tickers = list(dict.fromkeys(tickers))
@@ -51,6 +51,7 @@ def descargar_historial(tickers, periodo="1y"):
                 "fechas": [d.date().isoformat() for d in tabla.index],
                 "cierres": [float(v) for v in tabla["Close"]],
                 "maximos": [float(v) for v in tabla["High"].fillna(tabla["Close"])],
+                "volumenes": [float(v) for v in tabla["Volume"].fillna(0)] if "Volume" in tabla else [],
             }
         time.sleep(1)  # ritmo moderado entre lotes
     return resultado
@@ -69,20 +70,35 @@ def resumen_precio(historial):
     }
 
 
-def datos_mercado(ticker):
-    """P/E adelantado, nombre, sector, acciones y moneda según Yahoo."""
-    info = con_reintentos(lambda: yf.Ticker(ticker).info, intentos=3) or {}
+def datos_mercado(info):
+    """P/E adelantado, nombre, sector y monedas a partir del `info` guardado de Yahoo."""
+    info = info or {}
     return {
         "nombre": info.get("longName") or info.get("shortName"),
         "sector_yahoo": info.get("sector"),
+        "industria_yahoo": info.get("industry"),
         "forward_pe": _limpio(info.get("forwardPE")),
         "trailing_pe": _limpio(info.get("trailingPE")),
-        "acciones": _limpio(info.get("sharesOutstanding")),
-        "market_cap": _limpio(info.get("marketCap")),
         "moneda": info.get("currency"),
         "moneda_financiera": info.get("financialCurrency"),
         "tipo": info.get("quoteType"),
     }
+
+
+def tipo_de_cambio(pares):
+    """
+    {(desde, hacia): (unidades de `hacia` por 1 `desde`, fecha)} con el último
+    cierre de Yahoo («MXNUSD=X»). Un par que falla no aparece.
+    """
+    resultado = {}
+    for desde, hacia in set(pares):
+        if desde == hacia:
+            resultado[(desde, hacia)] = (1.0, None)
+            continue
+        hist = descargar_historial([f"{desde}{hacia}=X"], periodo="1mo").get(f"{desde}{hacia}=X")
+        if hist:
+            resultado[(desde, hacia)] = (hist["cierres"][-1], hist["fechas"][-1])
+    return resultado
 
 
 def multiplos_historicos(ticker, cierres_mensuales):

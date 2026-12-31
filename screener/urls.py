@@ -12,5 +12,7 @@ urlpatterns = [
     path("ajustes/", views.ajustes, name="ajustes"),
     path("ajustes/seguimiento/", views.agregar_seguimiento, name="agregar_seguimiento"),
     path("ajustes/seguimiento/<int:pk>/quitar/", views.quitar_seguimiento, name="quitar_seguimiento"),
+    path("ajustes/universo/", views.agregar_emisora, name="agregar_emisora"),
+    path("ajustes/universo/<int:pk>/quitar/", views.quitar_emisora, name="quitar_emisora"),
     path("metodologia/", views.metodologia, name="metodologia"),
 ]

@@ -13,14 +13,28 @@
 {% else %}
     <p class="text-muted small">Sector: {{ fila.sector }} · Precio al {{ fila.fecha_precio }} · Estados financieros: {{ fila.fuente_estados }}</p>
     <div class="row mb-3">
-        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Precio</h6><h4>${{ fila.precio|num:2 }}</h4></div></div></div>
-        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Valor intrínseco estimado</h6><h4>{% if fila.valor_intrinseco %}${{ fila.valor_intrinseco|num:2 }}{% else %}—{% endif %}</h4></div></div></div>
-        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Precio de entrada sugerido</h6><h4>{% if fila.precio_entrada %}${{ fila.precio_entrada|num:2 }}{% else %}—{% endif %}</h4></div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Precio</h6><h4>{{ fila.precio|num:2 }} <small class="text-muted">{{ fila.moneda|default:"USD" }}</small></h4></div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Valor intrínseco estimado</h6><h4>{% if fila.valor_intrinseco %}{{ fila.valor_intrinseco|num:2 }}{% else %}—{% endif %}</h4></div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Precio de entrada sugerido</h6><h4>{% if fila.precio_entrada %}{{ fila.precio_entrada|num:2 }}{% else %}—{% endif %}</h4></div></div></div>
         <div class="col-md-3"><div class="card"><div class="card-body"><h6 class="text-muted">Puntaje</h6><h4>{{ fila.puntaje|num:1 }}</h4></div></div></div>
     </div>
     <p><strong>Riesgo principal:</strong> {{ fila.riesgo }}</p>
-    <p class="small text-muted">Valuación por flujo descontado: {% if fila.valor_dcf %}${{ fila.valor_dcf|num:2 }}{% else %}—{% endif %} ·
-       Valuación por múltiplo del flujo normalizado: {% if fila.valor_multiplo %}${{ fila.valor_multiplo|num:2 }}{% else %}—{% endif %}</p>
+    <p class="small text-muted">Valuación por flujo descontado: {% if fila.valor_dcf %}{{ fila.valor_dcf|num:2 }}{% else %}—{% endif %} ·
+       Valuación por múltiplo del flujo normalizado: {% if fila.valor_multiplo %}{{ fila.valor_multiplo|num:2 }}{% else %}—{% endif %}</p>
+
+    {% with q=fila.calidad c=fila.capitalizacion %}
+    {% if q %}
+    <h5>Origen y calidad de los datos</h5>
+    <ul class="small">
+        <li>Estados financieros: {{ fila.fuente_estados }} en {{ fila.moneda_estados }}; último cierre anual {{ q.ultimo_anual.fin }}{% if q.ultimo_anual.forma %} ({{ q.ultimo_anual.forma }}{% if q.ultimo_anual.presentado %}, presentado el {{ q.ultimo_anual.presentado }}{% endif %}){% endif %}. Confianza: {{ q.confianza }}.</li>
+        <li>Deuda: {{ q.definicion_deuda|default:"sin definición" }}. Arrendamientos aparte: {{ fila.arrendamientos|num:0 }}.</li>
+        {% if c %}<li>Acciones: {{ c.unidades|num:0 }} ({{ c.fuente_acciones }}, {{ c.fecha_acciones }}){% if c.acciones_yahoo %}; Yahoo: {{ c.acciones_yahoo|num:0 }} (consulta de hoy), diferencia {{ c.diferencia|num:1 }}%{% endif %}{% if c.explicacion %} — {{ c.explicacion }}{% endif %}.</li>
+        <li>Capitalización: {{ c.capitalizacion_estados|num:0 }} {{ fila.moneda_estados }}{% if c.rango_estados %} (rango {{ c.rango_estados.0|num:0 }} a {{ c.rango_estados.1|num:0 }}){% endif %}{% if c.fx != 1 %}, tipo de cambio {{ c.fx|num:4 }} del {{ c.fecha_fx }}{% endif %}.</li>{% endif %}
+        {% for a in q.advertencias %}<li class="text-warning-emphasis">{{ a }}</li>{% endfor %}
+        {% if q.requiere_confirmacion %}<li><strong>Datos sólo de Yahoo para una emisora de la BMV: confirma sus cifras contra el reporte anual.</strong></li>{% endif %}
+    </ul>
+    {% endif %}
+    {% endwith %}
 
     <h5>Filtros</h5>
     <table class="table table-sm">

@@ -46,6 +46,16 @@ UMBRALES = [
      "Avisa si VOO cierra este porcentaje abajo de su cierre más alto de los últimos días.", 5.0, "pct"),
     ("dias_alerta_voo", "Días bursátiles para la alerta de VOO",
      "Ventana de cierres que se compara.", 7, "entero"),
+    ("acciones_diferencia_advertencia", "Diferencia de acciones para advertencia (%)",
+     "Diferencia entre las acciones propias (SEC o suma de series) y las de Yahoo a partir de la cual se advierte.", 2.0, "pct"),
+    ("acciones_diferencia_sin_datos", "Diferencia de acciones para «sin datos» (%)",
+     "Arriba de esta diferencia, sin explicación (ADR o varias series), la emisora queda sin datos.", 5.0, "pct"),
+    ("capitalizacion_minima_usd", "Capitalización mínima (millones de USD)",
+     "Emisoras más chicas se excluyen. 1,000 M deja dentro a las medianas y a la mayoría de las pequeñas líquidas.", 1000.0, "veces"),
+    ("liquidez_minima_usd", "Liquidez mínima en EE. UU. (millones de USD diarios)",
+     "Promedio operado de los últimos 60 días. Permite entrar y salir sin mover el precio.", 10.0, "veces"),
+    ("liquidez_minima_mxn", "Liquidez mínima en la BMV (millones de MXN diarios)",
+     "Promedio operado de los últimos 60 días. La BMV opera mucho menos que EE. UU.", 20.0, "veces"),
     ("tamano_ranking", "Acciones en el ranking diario",
      "Cuántas acciones muestra el top (entre 10 y 15).", 15, "entero"),
 ]
@@ -75,14 +85,14 @@ WATCHLIST_INICIAL = [
 
 # Fuente de cada métrica, para mostrarla en la sección.
 FUENTES_METRICAS = [
-    ("Precio, máximo de 52 semanas, historial de cierres", "Yahoo Finance (yfinance)"),
+    ("Precio, volumen, máximo de 52 semanas, historial de cierres y tipos de cambio", "Yahoo Finance (yfinance)"),
     ("P/E adelantado (forward P/E)", "Yahoo Finance (yfinance)"),
     ("Sector", "Lista del índice (Wikipedia) o Yahoo Finance"),
-    ("Estados financieros: utilidad, capital, deuda, efectivo, flujo operativo, inversiones, márgenes, recompras y dividendos",
-     "SEC EDGAR (companyfacts, reportes 10-K y 20-F)"),
-    ("Respaldo de estados financieros cuando la SEC no tiene el dato (por ejemplo TSM o MELI)",
-     "Yahoo Finance (yfinance)"),
-    ("Acciones en circulación", "SEC EDGAR; si falta, Yahoo Finance"),
-    ("Listas S&P 500, Nasdaq 100 y S&P 400", "Wikipedia, guardadas en caché 7 días"),
+    ("Estados financieros: utilidad, capital, deuda, arrendamientos, efectivo, flujo operativo, inversiones, compensación en acciones, márgenes, recompras y dividendos",
+     "SEC EDGAR (companyfacts: 10-K, 10-Q, 20-F y 40-F), una sola fuente por emisora"),
+    ("Estados financieros cuando la SEC no está completa o al día (BMV, algunos 20-F)",
+     "Yahoo Finance (yfinance), con confianza baja"),
+    ("Acciones en circulación", "Portada del último reporte a la SEC; si no hay, Yahoo Finance (suma de series en la BMV)"),
+    ("Listas S&P 500, Nasdaq 100, S&P 400 e IPC", "Wikipedia, se guarda la última lista válida 7 días"),
     ("Valor intrínseco, precio de entrada, puntaje y riesgo", "Cálculo propio de MyC60 (ver Metodología)"),
 ]

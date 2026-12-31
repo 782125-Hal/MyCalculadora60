@@ -59,4 +59,39 @@
         </form>
     </div>
 </div>
+
+<div class="card mb-4">
+    <div class="card-header">Emisoras agregadas al universo</div>
+    <div class="card-body">
+        <p class="small text-muted">El universo incluye el S&amp;P 500, el Nasdaq 100, el S&amp;P 400 y el IPC. Aquí puedes agregar otras,
+            por ejemplo emisoras medianas de la BMV. Las de la BMV con datos sólo de Yahoo Finance no pasan de «vigilar»
+            hasta que confirmes sus cifras contra el reporte anual.</p>
+        <table class="table table-sm">
+            <thead><tr><th>Ticker</th><th>Mercado</th><th>Nota</th><th></th></tr></thead>
+            <tbody>
+            {% for e in adicionales %}
+                <tr>
+                    <td>{{ e.ticker }}</td><td>{{ e.get_mercado_display }}</td><td class="small">{{ e.nota }}</td>
+                    <td>
+                        <form method="post" action="{% url 'screener:quitar_emisora' e.pk %}">
+                            {% csrf_token %}
+                            <button class="btn btn-sm btn-outline-danger">Quitar</button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" class="text-muted small">Ninguna.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        <form method="post" action="{% url 'screener:agregar_emisora' %}" class="row g-2 align-items-end">
+            {% csrf_token %}
+            <div class="col-md-3"><label class="form-label">Ticker</label><input class="form-control" name="ticker" placeholder="GCC" required></div>
+            <div class="col-md-3"><label class="form-label">Mercado</label>
+                <select class="form-select" name="mercado"><option value="BMV">BMV</option><option value="EEUU">EE. UU.</option></select></div>
+            <div class="col-md-4"><label class="form-label">Nota</label><input class="form-control" name="nota"></div>
+            <div class="col-md-2"><button class="btn btn-success w-100">Agregar</button></div>
+        </form>
+    </div>
+</div>
 {% endblock %}
