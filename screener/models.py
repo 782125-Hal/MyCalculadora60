@@ -79,8 +79,57 @@ class CorridaScreener(models.Model):
         return f"Corrida {self.fecha} ({self.get_estado_display()})"
 
 
+class FuenteDatos(models.Model):
+    """
+    Última copia válida de cada fuente, recortada a lo que usa el screener.
+
+    Una descarga que falla o llega vacía o incompleta no sobrescribe la copia:
+    sólo se anota en `ultimo_intento` y `ultimo_error`, y la corrida avisa con
+    la fecha de la copia que usó (`consultado`).
+    """
+    fuente = models.CharField(max_length=20)       # sec, yahoo_estados, yahoo_info, wikipedia, ...
+    clave = models.CharField(max_length=120)       # CIK, ticker o nombre de la lista
+    contenido = models.JSONField()
+    # Huella de lo que se pidió (por ejemplo, la lista de etiquetas XBRL). Si
+    # cambia, la copia se vuelve a descargar aunque esté vigente.
+    version = models.CharField(max_length=40, blank=True)
+    consultado = models.DateTimeField()
+    ultimo_intento = models.DateTimeField(null=True, blank=True)
+    ultimo_error = models.CharField(max_length=300, blank=True)
+    tamano = models.IntegerField(default=0)        # bytes del JSON guardado
+
+    class Meta:
+        verbose_name = "Fuente de datos del screener"
+        constraints = [models.UniqueConstraint(fields=["fuente", "clave"], name="screener_fuente_clave_unica")]
+
+    def __str__(self):
+        return f"{self.fuente}:{self.clave}"
+
+
+class EmisoraAdicional(models.Model):
+    """Emisoras que se agregan al universo desde Ajustes (por ejemplo, BMV fuera del IPC)."""
+    MERCADO_EEUU = "EEUU"
+    MERCADO_BMV = "BMV"
+    MERCADOS = [(MERCADO_EEUU, "EE. UU."), (MERCADO_BMV, "BMV")]
+
+    ticker = models.CharField(max_length=20, unique=True)
+    mercado = models.CharField(max_length=4, choices=MERCADOS)
+    nota = models.CharField(max_length=200, blank=True)
+    creado = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["mercado", "ticker"]
+        verbose_name = "Emisora adicional del universo"
+
+    def __str__(self):
+        return self.ticker
+
+
 class CacheDatos(models.Model):
-    """Respuestas descargadas (listas de índices, CIK, estados financieros)."""
+    """
+    Formato anterior: respuestas completas sin recortar. Ya no se usa; la tabla
+    se conserva hasta vaciarla con autorización (ver FuenteDatos).
+    """
     clave = models.CharField(max_length=200, unique=True)
     contenido = models.JSONField()
     guardado = models.DateTimeField(auto_now=True)
