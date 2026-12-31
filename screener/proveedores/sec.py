@@ -201,6 +201,53 @@ def validar_envios(contenido):
     return None if contenido and isinstance(contenido.get("envios"), list) else "llegó vacía"
 
 
+URL_DOCUMENTO = "https://www.sec.gov/Archives/edgar/data/{cik}/{accn}/{archivo}"
+URL_INDICE = "https://www.sec.gov/Archives/edgar/data/{cik}/{accn}/index.json"
+VERSION_8K = "1"
+
+_VENTA = r"(spin-?off|separation|distribution of (all|the) |completed (the |its )?(previously announced )?(sale|divestiture|disposition)|sold (all|substantially)|divest)"
+_COMPRA = r"(completed (the |its )?(previously announced )?(acquisition|merger|business combination)|acquisition of|acquired|merger)"
+
+
+def clasificar_201(texto):
+    """
+    Tipo de operación del punto 2.01 del 8-K: «venta» (spin-off, venta o
+    desinversión), «adquisicion» o «no determinado». Se lee sólo la sección
+    2.01; gana la primera mención.
+    """
+    import re
+    seccion = re.search(r"Item\s*2\.01(.*?)(Item\s*\d\.\d\d|$)", texto or "", re.I | re.S)
+    cuerpo = seccion.group(1) if seccion else (texto or "")
+    venta = re.search(_VENTA, cuerpo, re.I)
+    compra = re.search(_COMPRA, cuerpo, re.I)
+    if venta and (not compra or venta.start() < compra.start()):
+        return "venta", cuerpo[max(0, venta.start() - 80): venta.end() + 160].strip()
+    if compra:
+        return "adquisicion", cuerpo[max(0, compra.start() - 80): compra.end() + 160].strip()
+    return "no determinado", cuerpo[:240].strip()
+
+
+def descargar_8k(cik, accn):
+    """Clasificación del punto 2.01 de un 8-K: {"tipo", "evidencia", "accn"}."""
+    import html
+    import re
+    from ..red import descargar_texto
+    sin_guiones = accn.replace("-", "")
+    indice = descargar_json(URL_INDICE.format(cik=cik, accn=sin_guiones)) or {}
+    archivos = [i["name"] for i in indice.get("directory", {}).get("item", [])
+                if i["name"].endswith(".htm") and not i["name"].startswith("R")]
+    texto = ""
+    for archivo in archivos[:2]:
+        crudo = descargar_texto(URL_DOCUMENTO.format(cik=cik, accn=sin_guiones, archivo=archivo))
+        texto += " " + re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", crudo)))
+    tipo, evidencia = clasificar_201(texto)
+    return {"tipo": tipo, "evidencia": re.sub(r"\s+", " ", evidencia)[:300], "accn": accn}
+
+
+def validar_8k(contenido):
+    return None if contenido and contenido.get("tipo") else "llegó vacía"
+
+
 def cambios_corporativos(envios, desde):
     """8-K con adquisiciones completadas o emisión de acciones presentados después de `desde`."""
     cambios = []

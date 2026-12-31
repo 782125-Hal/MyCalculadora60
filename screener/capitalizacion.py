@@ -52,31 +52,60 @@ def ajustar_por_splits(estados, splits):
     return [{"fecha": f, "razon": r} for f, r in splits if f > estados["anios"][-1]["fecha"]]
 
 
-def cambio_corporativo(estados, info, cambios, umbral):
+def cambio_corporativo(estados, info, envios, clasificar, umbral, excepciones=()):
     """
-    Motivo (texto) si hubo una fusión o una emisión grande después del último
-    estado anual, o None. `cambios`: 8-K con puntos 2.01 o 3.02 posteriores.
-    - 2.01 (adquisición completada): siempre.
-    - 3.02 (venta de acciones): sólo si las acciones de hoy superan en más de
-      `umbral`% a las de la última portada (ajustadas por splits) y el 8-K es
-      posterior a esa portada.
+    Revisa los 8-K con puntos 2.01 (adquisición o venta completada) y 3.02
+    (venta de acciones) cuyo efecto todavía no está completo en los últimos
+    12 meses de resultados (fecha del 8-K + 365 días > fin del último periodo).
+    La marca no se quita sólo porque salga una portada o un 10-K nuevo.
+
+    Devuelve None o {"nivel": "sin_datos" | "tope", "motivo": ..., "accn": ...}:
+    - venta o spin-off: sin datos, aunque las acciones no cambien;
+    - adquisición con acciones de hoy > `umbral`% sobre el promedio diluido del
+      periodo de los resultados (ajustado por splits): sin datos;
+    - adquisición en efectivo u operación menor, o tipo no determinado: tope en
+      «vigilar», salvo excepción manual (`excepciones`: números de acceso).
+    - 3.02 posterior a la última portada con acciones > `umbral`%: sin datos.
+    `clasificar(accn)` devuelve {"tipo", "evidencia"} del 8-K.
     """
-    for c in cambios:
-        if "2.01" in c["puntos"]:
-            return f"cambio corporativo: 8-K del {c['fecha']} (punto 2.01, adquisición completada; {c['accn']})"
-    portada = (estados or {}).get("acciones") if (estados or {}).get("fuente") == "SEC EDGAR" else None
-    # Sólo cuenta una emisión posterior a la última portada: una anterior ya está en
-    # esa cifra y no explica una diferencia de hoy (ORA: bonos convertibles de marzo).
-    emisiones = [c for c in cambios if "3.02" in c["puntos"] and portada and c["fecha"] > portada["fecha"]]
-    hoy = max([v for v in (info.get("sharesOutstanding"), info.get("impliedSharesOutstanding")) if v] or [0])
-    if emisiones and portada and hoy:
-        antes = portada["total"] / ACCIONES_POR_ADR.get(info.get("_ticker"), 1) * factor_splits(info.get("splits"), portada["fecha"])
-        crecimiento = (hoy - antes) / antes * 100
-        if crecimiento > umbral:
-            c = emisiones[-1]
-            return (f"cambio corporativo: emisión de acciones (8-K del {c['fecha']}, punto 3.02; {c['accn']}); "
-                    f"acciones +{crecimiento:.1f}% desde la portada del {portada['fecha']}")
-    return None
+    from datetime import timedelta
+    fin = estados["anios"][0]["fecha"]
+    if estados.get("ttm") and estados["ttm"].get("fecha"):
+        fin = max(fin, estados["ttm"]["fecha"])
+    desde = (date.fromisoformat(fin) - timedelta(days=365)).isoformat()
+    cifras = [v for v in (info.get("sharesOutstanding"), info.get("impliedSharesOutstanding")) if v]
+    portada = estados.get("acciones") if estados.get("fuente") == "SEC EDGAR" else None
+    if portada:
+        cifras.append(portada["total"] / ACCIONES_POR_ADR.get(info.get("_ticker"), 1)
+                      * factor_splits(info.get("splits"), portada["fecha"]))
+    hoy = max(cifras) if cifras else None
+    diluidas = estados["anios"][0].get("acciones_diluidas")  # ya ajustadas por splits
+    crecimiento = (hoy - diluidas) / diluidas * 100 if hoy and diluidas else None
+    texto_crec = f"acciones {crecimiento:+.1f}% contra el promedio diluido de {fin[:4]}" if crecimiento is not None else \
+        "sin promedio diluido para comparar acciones"
+
+    tope = None
+    for fecha, forma, puntos, accn in sorted((envios or {}).get("envios", []), key=lambda e: e[0]):
+        if fecha <= desde:
+            continue
+        if "2.01" in (puntos or ""):
+            c = clasificar(accn) or {"tipo": "no determinado", "evidencia": ""}
+            base = f"8-K del {fecha} (punto 2.01; {accn})"
+            if c["tipo"] == "venta":
+                return {"nivel": "sin_datos", "accn": accn,
+                        "motivo": f"cambio corporativo: venta o spin-off, {base}; sin cifras comparables todavía"}
+            if c["tipo"] == "adquisicion" and crecimiento is not None and crecimiento > umbral:
+                return {"nivel": "sin_datos", "accn": accn,
+                        "motivo": f"cambio corporativo: adquisición con emisión de acciones, {base}; {texto_crec}"}
+            if accn not in excepciones:
+                tipo = "adquisición en efectivo u operación menor" if c["tipo"] == "adquisicion" else \
+                    "operación del 8-K no clasificada (revisar)"
+                tope = tope or {"nivel": "tope", "accn": accn, "motivo": f"{tipo}, {base}; {texto_crec}"}
+        elif "3.02" in (puntos or "") and portada and fecha > portada["fecha"] and crecimiento is not None \
+                and crecimiento > umbral:
+            return {"nivel": "sin_datos", "accn": accn,
+                    "motivo": f"cambio corporativo: emisión de acciones, 8-K del {fecha} (punto 3.02; {accn}); {texto_crec}"}
+    return tope
 
 
 def estado_precio(historial, fecha_referencia):

@@ -21,7 +21,7 @@ from django.utils import timezone
 from . import almacen, analisis, capitalizacion, fundamentales, precios, sectores
 from .calendario import fecha_bursatil
 from .correo import enviar_corrida, enviar_falla
-from .models import AccionSeguimiento, ConfiguracionScreener, CorridaScreener
+from .models import AccionSeguimiento, ConfiguracionScreener, CorridaScreener, ExcepcionTope
 from .proveedores import sec
 from .red import descargar_json
 from .universo import ADR_BMV, cargar_universo
@@ -93,14 +93,14 @@ def _analizar_ticker(ticker, base, historiales, u, contexto):
     if not estados:
         return "sin_datos", {"causas": calidad["causas"]}
 
-    # Fusión o emisión grande después del último estado anual: las acciones de hoy
-    # no son comparables con el flujo, la utilidad y la deuda anteriores.
-    cambios = sec.cambios_corporativos(fuentes.envios(), estados["anios"][0]["fecha"])
-    motivo = capitalizacion.cambio_corporativo(estados, {**info, "_ticker": ticker}, cambios,
-                                               u["acciones_diferencia_sin_datos"])
-    if motivo:
-        return "sin_datos", {"causas": [motivo], "cambio_corporativo": True}
     splits = capitalizacion.ajustar_por_splits(estados, info.get("splits"))
+    # Fusión, venta o emisión grande que los últimos 12 meses todavía no reflejan
+    # completa: las acciones y los resultados no son comparables.
+    excepciones = set(ExcepcionTope.objects.filter(ticker=ticker).values_list("accn", flat=True))
+    cambio = capitalizacion.cambio_corporativo(estados, {**info, "_ticker": ticker}, fuentes.envios(),
+                                               fuentes.ocho_k, u["acciones_diferencia_sin_datos"], excepciones)
+    if cambio and cambio["nivel"] == "sin_datos":
+        return "sin_datos", {"causas": [cambio["motivo"]], "cambio_corporativo": True}
 
     fx, fecha_fx = contexto["fx"].obtener(mercado.get("moneda"), estados["moneda"])
     info_series = {}
@@ -153,6 +153,9 @@ def _analizar_ticker(ticker, base, historiales, u, contexto):
         tope.append("flujo libre sin ajustar por compensación en acciones")
     if calidad["requiere_confirmacion"]:
         tope.append("emisora de la BMV: confirmar cifras contra el reporte anual")
+    if cambio:  # adquisición en efectivo u operación menor
+        tope.append(cambio["motivo"])
+        advertencias.append(cambio["motivo"].capitalize() + ".")
     datos["calidad"] = {
         "tope_vigilar": tope,
         "estado": "advertencia" if advertencias or cap["estado"] == "advertencia" else "completo",

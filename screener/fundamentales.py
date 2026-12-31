@@ -136,6 +136,16 @@ class Fuentes:
                              lambda: con_reintentos(lambda: yahoo.descargar_info(self._ticker_yf()), intentos=2),
                              yahoo.validar_info, HORAS_YAHOO_INFO, yahoo.VERSION_INFO)[0]
 
+    def ocho_k(self, accn):
+        """Clasificación del punto 2.01 de un 8-K (no cambia: se guarda un año)."""
+        if not self.cik:
+            return None
+        contenido, aviso = almacen.obtener("sec_8k", accn, descargar=lambda: sec.descargar_8k(self.cik, accn),
+                                           validar=sec.validar_8k, max_horas=24 * 365, version=sec.VERSION_8K)
+        if aviso:
+            self.avisos.append(aviso)
+        return contenido
+
     def envios(self):
         if not self.cik:
             return None

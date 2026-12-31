@@ -307,16 +307,22 @@ class CambiosCorporativosTests(TestCase):
     def setUp(self):
         self.u = umbrales_por_defecto()
 
+    def _cambio(self, ticker, info, clasificacion, excepciones=(), estados=None):
+        est = estados or sec.estados(_sec(ticker))
+        capitalizacion.ajustar_por_splits(est, info.get("splits"))
+        return capitalizacion.cambio_corporativo(est, {**info, "_ticker": ticker}, _cargar(f"sec_envios_{ticker}"),
+                                                 lambda accn: clasificacion, 5, excepciones)
+
     def test_sndk_split_ajusta_acciones_y_no_es_error_de_yahoo(self):
         est = sec.estados(_sec("SNDK"))
         info = {"sharesOutstanding": 1_138_314_920, "impliedSharesOutstanding": 1_138_314_920,
                 "splits": [["2026-11-20", 8.0]]}
-        self.assertIsNone(capitalizacion.cambio_corporativo(
-            est, {**info, "_ticker": "SNDK"}, sec.cambios_corporativos(_cargar("sec_envios_SNDK"), est["anios"][0]["fecha"]), 5))
         diluidas_antes = est["anios"][0]["acciones_diluidas"]
         aplicados = capitalizacion.ajustar_por_splits(est, info["splits"])
         self.assertEqual(aplicados, [{"fecha": "2026-11-20", "razon": 8.0}])
         self.assertEqual(est["anios"][0]["acciones_diluidas"], diluidas_antes * 8)
+        self.assertIsNone(capitalizacion.cambio_corporativo(
+            est, {**info, "_ticker": "SNDK"}, _cargar("sec_envios_SNDK"), lambda a: None, 5))
         cap = capitalizacion.calcular("SNDK", estados=est, info=info, historiales={"SNDK": _historial(100.0)},
                                       info_series={}, fx=1.0, fecha_fx=None, fecha_referencia="2026-12-30", u=self.u,
                                       acciones_diluidas=est["anios"][0]["acciones_diluidas"])
@@ -324,24 +330,64 @@ class CambiosCorporativosTests(TestCase):
         self.assertEqual(cap["grupo"], "menos de 2%")
         self.assertIn("split 8 por 1", cap["explicacion"])
 
-    def test_kmb_compra_de_kenvue_es_cambio_corporativo(self):
+    def test_sitm_compra_de_renesas_con_acciones_es_sin_datos(self):
+        """SITM hoy: 8-K del 01/07/2026 (2.01): Renesas por ~1,500 M USD y 3,558,691 acciones; split 3:1 el 07/12."""
+        info = {"sharesOutstanding": 90_629_193, "splits": [["2026-12-07", 3.0]]}
+        cambio = self._cambio("SITM", info, {"tipo": "adquisicion", "evidencia": "completed the acquisition"})
+        self.assertEqual(cambio["nivel"], "sin_datos")
+        self.assertEqual(cambio["accn"], "0001193125-26-291561")
+        self.assertIn("emisión de acciones", cambio["motivo"])
+
+    def test_kmb_sigue_marcada_con_su_10k_de_2026(self):
+        """Simulación: sale el 10-K de 2026 (cierre 31/12/2026). Kenvue entró el 02/11/2026: sólo 2 meses
+        en los resultados, así que la marca sigue aunque haya portada y 10-K nuevos."""
         est = sec.estados(_sec("KMB"))
-        cambios = sec.cambios_corporativos(_cargar("sec_envios_KMB"), est["anios"][0]["fecha"])
-        motivo = capitalizacion.cambio_corporativo(
-            est, {"sharesOutstanding": 613_675_314, "_ticker": "KMB", "splits": []}, cambios, 5)
-        self.assertIn("cambio corporativo", motivo)
-        self.assertIn("2026-11-02", motivo)
-        self.assertIn("0001104659-26-120990", motivo)
+        anio_2026 = dict(est["anios"][0], fecha="2026-12-31")
+        est["anios"] = [anio_2026] + est["anios"]
+        est["ttm"] = None
+        est["acciones"] = {"total": 613_675_314, "fecha": "2027-01-29", "accn": "x", "clases": 1}
+        cambio = self._cambio("KMB", {"sharesOutstanding": 613_675_314, "splits": []},
+                              {"tipo": "adquisicion", "evidencia": "completed its previously announced acquisition of Kenvue"},
+                              estados=est)
+        self.assertEqual(cambio["nivel"], "sin_datos")
+        self.assertIn("2026-11-02", cambio["motivo"])
+        # Un año completo después (resultados al 31/12/2027), la marca se quita.
+        est["anios"][0] = dict(anio_2026, fecha="2027-12-31", acciones_diluidas=610e6)
+        self.assertIsNone(self._cambio("KMB", {"sharesOutstanding": 613_675_314, "splits": []},
+                                       {"tipo": "adquisicion", "evidencia": ""}, estados=est))
+
+    def test_venta_o_spinoff_es_sin_datos_aunque_no_cambien_las_acciones(self):
+        cambio = self._cambio("KMB", {"sharesOutstanding": 333e6, "splits": []},
+                              {"tipo": "venta", "evidencia": "completed the spin-off"})
+        self.assertEqual(cambio["nivel"], "sin_datos")
+        self.assertIn("venta o spin-off", cambio["motivo"])
+
+    def test_compra_en_efectivo_es_tope_y_se_puede_exceptuar(self):
+        cambio = self._cambio("KMB", {"sharesOutstanding": 333e6, "splits": []},
+                              {"tipo": "adquisicion", "evidencia": "completed the acquisition for cash"})
+        self.assertEqual(cambio["nivel"], "tope")
+        self.assertIn("efectivo", cambio["motivo"])
+        self.assertIsNone(self._cambio("KMB", {"sharesOutstanding": 333e6, "splits": []},
+                                       {"tipo": "adquisicion", "evidencia": ""},
+                                       excepciones={"0001104659-26-120990"}))
+
+    def test_clasificar_201(self):
+        self.assertEqual(sec.clasificar_201("Item 2.01 Completion of Acquisition or Disposition of Assets. "
+                                            "On November 2, 2026, K-C completed its previously announced acquisition "
+                                            "of Kenvue Inc. Item 3.03 ...")[0], "adquisicion")
+        self.assertEqual(sec.clasificar_201("Item 2.01 ... the Company completed the previously announced "
+                                            "separation of its Kimberly unit through a spin-off. Item 9.01")[0], "venta")
+        self.assertEqual(sec.clasificar_201("Item 2.01 See Item 1.01. Item 9.01")[0], "no determinado")
 
     def test_emision_anterior_a_la_portada_no_explica_la_diferencia(self):
         """ORA: 8-K 3.02 de marzo (bonos convertibles), portada de noviembre. No es cambio corporativo."""
-        est = {"fuente": "SEC EDGAR", "acciones": {"total": 61.5e6, "fecha": "2026-11-01"}}
-        cambios = [{"fecha": "2026-03-23", "puntos": ["3.02"], "accn": "0001213900-26-032467"}]
-        self.assertIsNone(capitalizacion.cambio_corporativo(
-            est, {"sharesOutstanding": 69.1e6, "splits": [], "_ticker": "ORA"}, cambios, 5))
-        cambios[0]["fecha"] = "2026-11-16"
-        self.assertIn("emisión de acciones", capitalizacion.cambio_corporativo(
-            est, {"sharesOutstanding": 69.1e6, "splits": [], "_ticker": "ORA"}, cambios, 5))
+        est = {"fuente": "SEC EDGAR", "acciones": {"total": 61.5e6, "fecha": "2026-11-01"}, "ttm": None,
+               "anios": [{"fecha": "2025-12-31", "acciones_diluidas": 61.0e6}]}
+        envios = {"envios": [["2026-03-23", "8-K", "1.01,2.03,3.02", "0001213900-26-032467"]]}
+        info = {"sharesOutstanding": 69.1e6, "splits": [], "_ticker": "ORA"}
+        self.assertIsNone(capitalizacion.cambio_corporativo(est, info, envios, lambda a: None, 5))
+        envios["envios"][0][0] = "2026-11-16"
+        self.assertIn("emisión de acciones", capitalizacion.cambio_corporativo(est, info, envios, lambda a: None, 5)["motivo"])
 
     def test_pcg_portada_incluye_acciones_de_la_subsidiaria(self):
         """10-Q de PG&E (0001004980-26-000055): la portada incluye 477,743,590 acciones de la Utility."""

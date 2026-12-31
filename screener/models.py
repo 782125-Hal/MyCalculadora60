@@ -125,6 +125,26 @@ class EmisoraAdicional(models.Model):
         return self.ticker
 
 
+class ExcepcionTope(models.Model):
+    """
+    Quita a mano el tope en «vigilar» por una adquisición en efectivo u operación
+    menor (8-K punto 2.01). Queda registrado quién decidió, por qué y cuándo.
+    """
+    ticker = models.CharField(max_length=20)
+    accn = models.CharField("Número de acceso del 8-K", max_length=25)
+    motivo = models.CharField(max_length=300)
+    fecha = models.DateField()
+    creado = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-fecha"]
+        verbose_name = "Excepción al tope en «vigilar»"
+        constraints = [models.UniqueConstraint(fields=["ticker", "accn"], name="screener_excepcion_unica")]
+
+    def __str__(self):
+        return f"{self.ticker} {self.accn}"
+
+
 class CacheDatos(models.Model):
     """
     Formato anterior: respuestas completas sin recortar. Ya no se usa; la tabla
