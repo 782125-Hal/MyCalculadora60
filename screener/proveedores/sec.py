@@ -203,10 +203,13 @@ def validar_envios(contenido):
 
 URL_DOCUMENTO = "https://www.sec.gov/Archives/edgar/data/{cik}/{accn}/{archivo}"
 URL_INDICE = "https://www.sec.gov/Archives/edgar/data/{cik}/{accn}/index.json"
-VERSION_8K = "1"
+VERSION_8K = "3"  # 3: más verbos de cierre
 
-_VENTA = r"(spin-?off|separation|distribution of (all|the) |completed (the |its )?(previously announced )?(sale|divestiture|disposition)|sold (all|substantially)|divest)"
-_COMPRA = r"(completed (the |its )?(previously announced )?(acquisition|merger|business combination)|acquisition of|acquired|merger)"
+_VENTA = (r"(spin-?off|separation of|distribution of (all|the) |(completed|consummated|closed) (the |its )?(previously announced )?"
+          r"(sale|divestiture|disposition)|sold (all|substantially)|divest)")
+_COMPRA = (r"((completed|consummated|closed) (the |its )?(previously announced )?(acquisition|merger|business combination)|"
+           r"completion of the (acquisition|merger)|became an? (direct |indirect )?wholly[- ]owned subsidiary|"
+           r"scheme of arrangement|acquisition of|acquired|merger)")
 
 
 def clasificar_201(texto):
@@ -216,8 +219,15 @@ def clasificar_201(texto):
     2.01; gana la primera mención.
     """
     import re
-    seccion = re.search(r"Item\s*2\.01(.*?)(Item\s*\d\.\d\d|$)", texto or "", re.I | re.S)
-    cuerpo = seccion.group(1) if seccion else (texto or "")
+    texto = texto or ""
+    # La portada a veces enumera «Item 2.01 … Item 2.03»: se usa la sección más larga.
+    secciones = [m.group(1) for m in re.finditer(r"Item\s*2\.01(.*?)(?=Item\s*\d\.\d\d|$)", texto, re.I | re.S)]
+    cuerpo = max(secciones, key=len) if secciones else texto
+    # Muchos 8-K describen la operación en la «Introductory Note» y el punto 2.01 sólo la cita.
+    if re.search(r"Introductory Note", cuerpo, re.I):
+        nota = re.search(r"Introductory Note(.*?)(?=Item\s*\d\.\d\d|$)", texto, re.I | re.S)
+        if nota:
+            cuerpo = nota.group(1) + " " + cuerpo
     venta = re.search(_VENTA, cuerpo, re.I)
     compra = re.search(_COMPRA, cuerpo, re.I)
     if venta and (not compra or venta.start() < compra.start()):

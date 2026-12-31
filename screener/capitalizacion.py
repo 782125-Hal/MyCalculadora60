@@ -99,9 +99,11 @@ def cambio_corporativo(estados, info, envios, clasificar, umbral, excepciones=()
             if c["tipo"] == "venta":
                 return {"nivel": "sin_datos", "accn": accn,
                         "motivo": f"cambio corporativo: venta o spin-off, {base}; sin cifras comparables todavía"}
-            if c["tipo"] == "adquisicion" and crecimiento is not None and crecimiento > umbral:
+            if c["tipo"] in ("adquisicion", "no determinado") and crecimiento is not None and crecimiento > umbral:
+                # Sin clasificar pero con más acciones: se trata como adquisición pagada con acciones.
+                tipo = "adquisición" if c["tipo"] == "adquisicion" else "operación no clasificada"
                 return {"nivel": "sin_datos", "accn": accn,
-                        "motivo": f"cambio corporativo: adquisición con emisión de acciones, {base}; {texto_crec}"}
+                        "motivo": f"cambio corporativo: {tipo} con emisión de acciones, {base}; {texto_crec}"}
             if accn not in excepciones:
                 tipo = "adquisición en efectivo u operación menor" if c["tipo"] == "adquisicion" else \
                     "operación del 8-K no clasificada (revisar)"

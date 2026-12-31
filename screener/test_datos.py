@@ -349,6 +349,9 @@ class CambiosCorporativosTests(TestCase):
         self.assertEqual(cambio["nivel"], "sin_datos")
         self.assertEqual(cambio["accn"], "0001193125-26-291561")
         self.assertIn("emisión de acciones", cambio["motivo"])
+        # Con el 8-K real sin clasificar («no determinado») el resultado es el mismo: +14% de acciones.
+        cambio = self._cambio("SITM", info, {"tipo": "no determinado", "evidencia": ""})
+        self.assertEqual(cambio["nivel"], "sin_datos")
 
     def test_kmb_sigue_marcada_con_su_10k_de_2026(self):
         """Simulación: sale el 10-K de 2026 (cierre 31/12/2026). Kenvue entró el 02/11/2026: sólo 2 meses
@@ -390,6 +393,13 @@ class CambiosCorporativosTests(TestCase):
         self.assertEqual(sec.clasificar_201("Item 2.01 ... the Company completed the previously announced "
                                             "separation of its Kimberly unit through a spin-off. Item 9.01")[0], "venta")
         self.assertEqual(sec.clasificar_201("Item 2.01 See Item 1.01. Item 9.01")[0], "no determinado")
+        # KMB real: la portada enumera los puntos y el 2.01 remite a la nota introductoria.
+        texto = ("Item 2.01 Completion of Acquisition Item 3.03 Material Modification Introductory Note "
+                 "On November 2, 2026, Kimberly-Clark Corporation completed its previously announced acquisition of "
+                 "Kenvue Inc. pursuant to the Agreement and Plan of Merger. Item 2.01. Completion of Acquisition or "
+                 "Disposition of Assets. As discussed in the Introductory Note, which is incorporated into this Item 2.01 "
+                 "by reference. Item 3.03 ...")
+        self.assertEqual(sec.clasificar_201(texto)[0], "adquisicion")
 
     def test_emision_anterior_a_la_portada_no_explica_la_diferencia(self):
         """ORA: 8-K 3.02 de marzo (bonos convertibles), portada de noviembre. No es cambio corporativo."""
