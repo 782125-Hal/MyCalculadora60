@@ -53,7 +53,11 @@ def ajustar_por_splits(estados, splits):
         return []
     for periodo in estados["anios"] + ([estados["ttm"]] if estados.get("ttm") else []):
         if periodo.get("acciones_diluidas"):
-            periodo["acciones_diluidas"] *= factor_splits(splits, periodo["fecha"])
+            # Un reporte presentado después del split ya reexpresa las acciones de
+            # años anteriores: se ajusta por la fecha de presentación del dato.
+            origen = periodo.get("_origen", {}).get("acciones_diluidas")
+            presentado = origen[5] if isinstance(origen, list) and len(origen) == 7 and origen[5] else periodo["fecha"]
+            periodo["acciones_diluidas"] *= factor_splits(splits, presentado)
     return [{"fecha": f, "razon": r} for f, r in splits if f > estados["anios"][-1]["fecha"]]
 
 

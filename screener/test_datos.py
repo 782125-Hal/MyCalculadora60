@@ -342,6 +342,17 @@ class CambiosCorporativosTests(TestCase):
         self.assertEqual(cap["grupo"], "menos de 2%")
         self.assertIn("split 8 por 1", cap["explicacion"])
 
+    def test_split_no_se_aplica_dos_veces_a_cifras_reexpresadas(self):
+        """DECK, split 6:1 del 17/09/2024: los 10-K posteriores ya reexpresan las acciones de años anteriores."""
+        est = sec.estados(_sec("DECK"))
+        antes = {a["fecha"]: (a["acciones_diluidas"], a["_origen"]["acciones_diluidas"][5]) for a in est["anios"]}
+        capitalizacion.ajustar_por_splits(est, [["2024-09-17", 6.0]])
+        for a in est["anios"]:
+            valor, presentado = antes[a["fecha"]]
+            self.assertEqual(a["acciones_diluidas"], valor * (6 if presentado < "2024-09-17" else 1))
+        # Todas las acciones diluidas quedan en la misma base (~150 M, no ~25 M ni ~900 M).
+        self.assertTrue(all(120e6 < a["acciones_diluidas"] < 200e6 for a in est["anios"]))
+
     def test_sitm_compra_de_renesas_con_acciones_es_sin_datos(self):
         """SITM hoy: 8-K del 01/07/2026 (2.01): Renesas por ~1,500 M USD y 3,558,691 acciones; split 3:1 el 07/12."""
         info = {"sharesOutstanding": 90_629_193, "splits": [["2026-12-07", 3.0]]}
