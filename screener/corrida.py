@@ -28,6 +28,10 @@ from .universo import ADR_BMV, cargar_universo
 
 logger = logging.getLogger("screener")
 
+# CIK de los reportes cuando el mapa de la SEC ya apunta a una entidad nueva sin
+# 10-K todavía. El CIK nuevo se conserva para los 8-K y reportes futuros.
+CIK_REPORTES = {"XOM": 34088}  # ExxonMobil: el mapa da 2115436, sin 10-K
+
 # Si más de esta fracción del universo queda sin precio, la corrida se da por fallida.
 MAX_FRACCION_SIN_PRECIO = 0.5
 ESTADOS_ANALIZADOS = ("completo", "advertencia")
@@ -76,7 +80,9 @@ def _analizar_ticker(ticker, base, historiales, u, contexto):
     historial = historiales.get(ticker)
     if not historial:
         return "sin_datos", {"causas": ["sin precios en Yahoo Finance"]}
-    fuentes = fundamentales.Fuentes(ticker, contexto["mapa_cik"].get(ticker), contexto["avisos_fuentes"])
+    cik_actual = contexto["mapa_cik"].get(ticker)
+    fuentes = fundamentales.Fuentes(ticker, CIK_REPORTES.get(ticker, cik_actual), contexto["avisos_fuentes"],
+                                    ciks_envios=[c for c in {CIK_REPORTES.get(ticker), cik_actual} if c])
     info = fuentes.info()
     if not info:
         return "sin_datos", {"causas": ["sin información de la emisora en Yahoo Finance"]}
@@ -104,7 +110,7 @@ def _analizar_ticker(ticker, base, historiales, u, contexto):
 
     fx, fecha_fx = contexto["fx"].obtener(mercado.get("moneda"), estados["moneda"])
     info_series = {}
-    for serie in capitalizacion.SERIES_BMV.get(ticker, []):
+    for serie in capitalizacion.OTRAS_CLASES.get(ticker, []):
         info_series[serie] = fundamentales.Fuentes(serie, None, contexto["avisos_fuentes"]).info()
     referencia = contexto["fecha_referencia"][_mercado(ticker, base)]
     cap = capitalizacion.calcular(ticker, estados=estados, info=info, historiales=historiales, info_series=info_series,
@@ -296,7 +302,7 @@ def _correr(corrida, u, limite):
         tickers = sorted(set(tickers[:limite]) | set(seguimiento))
     corrida.total_universo = len(tickers)
 
-    series = [s for t in tickers for s in capitalizacion.SERIES_BMV.get(t, [])]
+    series = [s for t in tickers for s in capitalizacion.OTRAS_CLASES.get(t, [])]
     historiales = precios.descargar_historial(tickers + ["VOO"] + series)
     con_precio = [t for t in tickers if t in historiales]
     if len(con_precio) < len(tickers) * (1 - MAX_FRACCION_SIN_PRECIO):

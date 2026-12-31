@@ -17,8 +17,13 @@ from datetime import date
 # Acciones ordinarias que representa cada ADR (verificado contra la SEC y Yahoo).
 ACCIONES_POR_ADR = {"TSM": 5, "PDD": 4}
 
-# Otras series de la misma emisora en la BMV que cuentan para su capitalización.
-SERIES_BMV = {"FEMSAUBD.MX": ["FEMSAUB.MX"]}
+# Otras clases o series de la misma emisora que cuentan para su capitalización;
+# cada una se valúa a su propio precio.
+OTRAS_CLASES = {
+    "FEMSAUBD.MX": ["FEMSAUB.MX"],  # FEMSA: unidades BD y B
+    "HEI": ["HEI-A"],               # HEICO: clase común y clase A
+    "LEN": ["LEN-B"],               # Lennar: clase A y clase B
+}
 
 # Un precio sin cambios o sin volumen en esta fracción de las últimas sesiones se marca como poco operado.
 FRACCION_POCO_OPERADO = 0.5
@@ -160,20 +165,26 @@ def calcular(ticker, *, estados, info, historiales, info_series, fx, fecha_fx, f
     splits = info.get("splits") or []
     componentes = []  # (ticker, acciones, precio, estado del precio)
     aplicados = []
-    if ticker in SERIES_BMV:
-        explicacion = "varias series en la BMV, cada una a su precio"
+    if ticker in OTRAS_CLASES:
+        explicacion = "varias clases o series, cada una a su precio"
         if not info.get("sharesOutstanding"):
             return {"estado": "sin_datos", "causa": f"sin acciones de la serie {ticker}"}
         componentes.append((ticker, info["sharesOutstanding"], precio, estado_precio(hist, fecha_referencia)))
-        for serie in SERIES_BMV[ticker]:
+        for serie in OTRAS_CLASES[ticker]:
             h = historiales.get(serie)
             i = info_series.get(serie) or {}
             if not h or not i.get("sharesOutstanding"):
                 return {"estado": "sin_datos", "causa": f"sin precio o acciones de la serie {serie}"}
             componentes.append((serie, i["sharesOutstanding"], h["cierres"][-1], estado_precio(h, fecha_referencia)))
         propias = sum(c[1] for c in componentes)
-        fuente_acciones, fecha_acciones = "Yahoo, suma de series", "consulta de hoy"
-        cifras_yahoo = [info["impliedSharesOutstanding"]] if info.get("impliedSharesOutstanding") else []
+        fuente_acciones, fecha_acciones = "Yahoo, suma de clases", "consulta de hoy"
+        # Se compara contra la portada de la SEC (total de clases) si es reciente; si no, contra Yahoo.
+        portada = (estados or {}).get("acciones") if (estados or {}).get("fuente") == "SEC EDGAR" else None
+        if portada and (date.fromisoformat(fecha_referencia) - date.fromisoformat(portada["fecha"])).days <= DIAS_PORTADA_MAXIMOS:
+            cifras_yahoo = [portada["total"] * factor_splits(splits, portada["fecha"])]
+            explicacion = None  # con portada, la suma de clases debe cuadrar
+        else:
+            cifras_yahoo = [info["impliedSharesOutstanding"]] if info.get("impliedSharesOutstanding") else []
     else:
         sec_acc = (estados or {}).get("acciones") if (estados or {}).get("fuente") == "SEC EDGAR" else None
         if sec_acc and (date.fromisoformat(fecha_referencia) - date.fromisoformat(sec_acc["fecha"])).days > DIAS_PORTADA_MAXIMOS:

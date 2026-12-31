@@ -232,7 +232,7 @@ class CapitalizacionTests(TestCase):
                                       fecha_referencia="2026-12-30", u=self.u)
         self.assertEqual(cap["estado"], "advertencia")  # diferencia con Yahoo explicada por las series
         self.assertEqual(cap["grupo"], "más de 5%")
-        self.assertIn("varias series", cap["explicacion"])
+        self.assertIn("cada una a su precio", cap["explicacion"])
         self.assertTrue(any("poco operado" in a for a in cap["avisos"]))
         bajo, alto = cap["rango_estados"]
         fcf = analisis.flujo_libre(est["anios"][0], sin_ajustar=True)  # FEMSA no reporta compensación en acciones
@@ -270,6 +270,18 @@ class CapitalizacionTests(TestCase):
                                       info_series={}, fx=1.0, fecha_fx=None, fecha_referencia="2026-12-30", u=self.u)
         self.assertEqual(cap["estado"], "ok")
         self.assertLess(cap["diferencia"], 0.2)
+
+    def test_hei_cada_clase_a_su_precio(self):
+        """HEICO: clase común y clase A cotizan a precios distintos; cada una a su precio."""
+        est = {"fuente": "SEC EDGAR", "acciones": {"total": 139e6, "fecha": "2026-12-01", "accn": "x", "clases": 2},
+               "anios": [{"fecha": "2025-10-31"}]}
+        info = {"sharesOutstanding": 55e6, "splits": []}
+        cap = capitalizacion.calcular("HEI", estados=est, info=info,
+                                      historiales={"HEI": _historial(300.0), "HEI-A": _historial(240.0)},
+                                      info_series={"HEI-A": {"sharesOutstanding": 84e6}}, fx=1.0, fecha_fx=None,
+                                      fecha_referencia="2026-12-30", u=self.u)
+        self.assertAlmostEqual(cap["capitalizacion"], 55e6 * 300 + 84e6 * 240)
+        self.assertEqual(cap["grupo"], "menos de 2%")  # 55 + 84 = 139 M, igual que la portada
 
     def test_sin_tipo_de_cambio_es_sin_datos(self):
         est = sec.estados(_sec("KO"))
@@ -398,6 +410,15 @@ class CambiosCorporativosTests(TestCase):
                                       acciones_diluidas=est["anios"][0]["acciones_diluidas"])
         self.assertEqual(cap["estado"], "advertencia")
         self.assertEqual(cap["unidades"], 2_202_429_703)
+
+
+class CikTests(TestCase):
+    def test_xom_usa_el_cik_de_sus_10k_y_revisa_ambos_para_8k(self):
+        self.assertEqual(corrida.CIK_REPORTES["XOM"], 34088)
+        f = fundamentales.Fuentes("XOM", 34088, [], ciks_envios=[34088, 2115436])
+        with mock.patch("screener.fundamentales.almacen.obtener",
+                        side_effect=lambda fuente, clave, **k: ({"envios": [["2026-01-02", "8-K", "8.01", clave]]}, None)):
+            self.assertEqual(sorted(e[3] for e in f.envios()["envios"]), ["2115436", "34088"])
 
 
 class RoicTests(TestCase):

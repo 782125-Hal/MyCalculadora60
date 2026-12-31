@@ -106,8 +106,9 @@ def _confirmar_sin_deuda(estados, estados_yahoo):
 class Fuentes:
     """Descarga perezosa y con caché de las fuentes de una emisora. Junta los avisos."""
 
-    def __init__(self, ticker, cik, avisos):
+    def __init__(self, ticker, cik, avisos, ciks_envios=None):
         self.ticker, self.cik, self.avisos = ticker, cik, avisos
+        self.ciks_envios = ciks_envios or ([cik] if cik else [])
         self._yf = None
         self._cache = {}
 
@@ -147,10 +148,16 @@ class Fuentes:
         return contenido
 
     def envios(self):
-        if not self.cik:
-            return None
-        return self._obtener("sec_envios", str(self.cik), lambda: sec.descargar_envios(self.cik), sec.validar_envios,
-                             HORAS_YAHOO_INFO, sec.VERSION_ENVIOS)[0]
+        """8-K de todos los CIK de la emisora (por ejemplo, el de sus 10-K y uno nuevo)."""
+        juntos = []
+        for cik in self.ciks_envios:
+            contenido, aviso = almacen.obtener("sec_envios", str(cik), descargar=lambda c=cik: sec.descargar_envios(c),
+                                               validar=sec.validar_envios, max_horas=HORAS_YAHOO_INFO,
+                                               version=sec.VERSION_ENVIOS)
+            if aviso:
+                self.avisos.append(aviso)
+            juntos += (contenido or {}).get("envios", [])
+        return {"envios": juntos} if self.ciks_envios else None
 
     def yahoo(self):
         def descargar():
